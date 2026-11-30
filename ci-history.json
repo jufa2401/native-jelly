@@ -1,4 +1,4 @@
-{"updated":"2026-11-30T18:54:30Z",
+{"updated":"2026-11-30T19:52:19Z",
 "ci":[
 {"id":38030063075,"at":"2026-10-10T06:11:19Z","sha":"98480e53b","title":"Merge pull request #13 from sostk/fix/profiles-first-paint","pr":null,"jobs":{"host unit tests (hostsim)":250,"host unit tests (default features)":306,"host lint + type-checks":197,"host python/shell/C gates":340,"cross-build (armv7) + artifact assertions":238,"host checks (NOT a device gate)":4}},
 {"id":38044108563,"at":"2026-10-10T10:12:39Z","sha":"3c0ebcf63","title":"Merge pull request #15 from sostk/ci/sentry-project-native-jelly","pr":null,"jobs":{"host unit tests (default features)":320,"host unit tests (hostsim)":215,"host python/shell/C gates":338,"cross-build (armv7) + artifact assertions":243,"host lint + type-checks":143,"host checks (NOT a device gate)":3}},
@@ -71,5 +71,6 @@
 {"id":46102275763,"at":"2026-11-28T03:19:12Z","sha":"079e4e0df","title":"jellyfin: make Remove from Continue Watching stick, by hiding the card on the TV","pr":null,"jobs":{"Linux simulator build + launch":305,"Windows launcher syntax":13,"macOS simulator build + launch":1036}},
 {"id":46115910240,"at":"2026-11-28T06:17:27Z","sha":"6460301a7","title":"player: TrueHD, Atmos and full-rate DTS-HD over HBR when an earc_route lease is offered","pr":null,"jobs":{"macOS simulator build + launch":815,"Windows launcher syntax":15,"Linux simulator build + launch":325}},
 {"id":46121131997,"at":"2026-11-28T07:25:17Z","sha":"d181bb2a6","title":"settings: install HBR support from Native Jelly itself, on explicit request (rooted webOS 6 TVs)","pr":null,"jobs":{"macOS simulator build + launch":951,"Linux simulator build + launch":312,"Windows launcher syntax":15}},
-{"id":46485049446,"at":"2026-11-30T18:30:30Z","sha":"abb8f1c6c","title":"net: a body with more than 4 GiB left is not cut at size mod 2^32","pr":36,"jobs":{"Windows launcher syntax":16,"Linux simulator build + launch":271,"macOS simulator build + launch":1423}}
+{"id":46485049446,"at":"2026-11-30T18:30:30Z","sha":"abb8f1c6c","title":"net: a body with more than 4 GiB left is not cut at size mod 2^32","pr":36,"jobs":{"Windows launcher syntax":16,"Linux simulator build + launch":271,"macOS simulator build + launch":1423}},
+{"id":46495766051,"at":"2026-11-30T19:29:26Z","sha":"e2a1dc832","title":"jf: a server mounted under a path is reached there","pr":52,"jobs":{"Linux simulator build + launch":239,"Windows launcher syntax":17,"macOS simulator build + launch":1048}}
 ]}
