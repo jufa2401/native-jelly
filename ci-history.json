@@ -1,4 +1,4 @@
-{"updated":"2026-12-01T03:42:36Z",
+{"updated":"2026-12-01T19:36:59Z",
 "ci":[
 {"id":38030063075,"at":"2026-10-10T06:11:19Z","sha":"98480e53b","title":"Merge pull request #13 from sostk/fix/profiles-first-paint","pr":null,"jobs":{"host unit tests (hostsim)":250,"host unit tests (default features)":306,"host lint + type-checks":197,"host python/shell/C gates":340,"cross-build (armv7) + artifact assertions":238,"host checks (NOT a device gate)":4}},
 {"id":38044108563,"at":"2026-10-10T10:12:39Z","sha":"3c0ebcf63","title":"Merge pull request #15 from sostk/ci/sentry-project-native-jelly","pr":null,"jobs":{"host unit tests (default features)":320,"host unit tests (hostsim)":215,"host python/shell/C gates":338,"cross-build (armv7) + artifact assertions":243,"host lint + type-checks":143,"host checks (NOT a device gate)":3}},
@@ -74,5 +74,6 @@
 {"id":46485049446,"at":"2026-11-30T18:30:30Z","sha":"abb8f1c6c","title":"net: a body with more than 4 GiB left is not cut at size mod 2^32","pr":36,"jobs":{"Windows launcher syntax":16,"Linux simulator build + launch":271,"macOS simulator build + launch":1423}},
 {"id":46495766051,"at":"2026-11-30T19:29:26Z","sha":"e2a1dc832","title":"jf: a server mounted under a path is reached there","pr":52,"jobs":{"Linux simulator build + launch":239,"Windows launcher syntax":17,"macOS simulator build + launch":1048}},
 {"id":46561971196,"at":"2026-12-01T02:33:28Z","sha":"0cbd7cb18","title":"devcaps: detect dts_restore_plus, and trust its DTS decoder under a dev trigger","pr":50,"jobs":{"Linux simulator build + launch":299,"Windows launcher syntax":16,"macOS simulator build + launch":1047}},
-{"id":46568818549,"at":"2026-12-01T03:28:51Z","sha":"1817484f6","title":"hbr: share DTS Enabler's earc_route module instead of fighting it","pr":null,"jobs":{"Windows launcher syntax":16,"macOS simulator build + launch":805,"Linux simulator build + launch":239}}
+{"id":46568818549,"at":"2026-12-01T03:28:51Z","sha":"1817484f6","title":"hbr: share DTS Enabler's earc_route module instead of fighting it","pr":null,"jobs":{"Windows launcher syntax":16,"macOS simulator build + launch":805,"Linux simulator build + launch":239}},
+{"id":46724706746,"at":"2026-12-01T19:17:58Z","sha":"bfdd3b14c","title":"player: a Segment seek that never reaches the panel reloads once at its target","pr":null,"jobs":{"macOS simulator build + launch":1122,"Windows launcher syntax":18,"Linux simulator build + launch":276}}
 ]}
