@@ -46,7 +46,7 @@ Three routes, chosen per title, best first:
 
 | Route | Carries | Needs |
 |---|---|---|
-| DD+ carrier, HBR | DTS-HD MA and DTS:X at full rate, TrueHD and Atmos (MAT) | webOS 6, and `/dev/earc_route` from the HBR install (this page's row, or the companion app) on a rooted TV |
+| DD+ carrier, HBR | DTS-HD MA and DTS:X at full rate, TrueHD and Atmos (MAT) | webOS 6, and `/dev/earc_route` from the HBR install (this page's row, or the companion app) on a rooted TV; or webOS 5 (LG CX) with a CX build of `earc_route` loaded by the owner and its node in the sandbox |
 | DD+ carrier, 192 kHz | DTS-HD MA up to ~6 Mb/s per frame (larger frames send their core) | webOS 6, and a receiver LG passes Dolby Digital Plus through to |
 | PCM core | the DTS 5.1 core | any receiver on ARC/eARC or optical |
 
@@ -81,7 +81,10 @@ TrueHD as MAT (type 22, a port of FFmpeg 9.0's `spdif` muxer, matched byte for b
 while a playback has armed the carrier (`nj_es_armed`) does it read the argument: each ES write is
 pointed at the next queued chunk, and the argument's buffer and size words are put back after the
 syscall, so liblxa reads back the block it passed. With the carrier off, or on any firmware but the
-webOS 6 the write was measured on, the hook forwards every call untouched. LG keeps timing, A/V
+webOS 6 the write was measured on, the hook forwards every call untouched. webOS 5 (an LG CX on
+04.64.00) makes the identical write (same request, word 8 = 1, 24576-byte bursts every 32 ms) and
+keeps liblxa in process, but there the carrier arms only while a valid `earc_route` lease node is in
+the sandbox, i.e. only for HBR (`es_carrier::carrier_allowed`). LG keeps timing, A/V
 sync, pause and seek exactly as for a DD+ title. A write the renderer refuses (`-1`, buffer full) is
 retried by liblxa with the same chunk. If LG makes no ES write by the 75th picture, its DD+ route is
 not in pass-through on this output: the carrier is switched off for the app run and the title
@@ -106,7 +109,11 @@ the installer, which checks its root-owned copies against the same values before
 because its number changes per load. During a playback the app writes `2` to the node and writes
 4x larger bursts, and closes it when playback ends. Without the node nothing changes. Tested on an
 LG C1 (webOS 6) with a Sony STR-DN1080 (DTS-HD MA, DTS:X and TrueHD Atmos with picture) and with an
-LG soundbar on eARC.
+LG soundbar on eARC. On webOS 5 the app offers no download (the pinned module is built for the C1's
+kernel): an LG CX runs Mokto's CX build of `earc_route` (`Mokto/earc_route`, release
+`cx-04.64.00-test.1`), loaded and given its sandbox node by the owner (the same `mknod` as
+`nativejelly-hbr.sh`'s `nodes`). Tested on an OLED65CX6LA (04.64.00) with an LG SN10YG on eARC:
+TrueHD 5.1 as MAT at 8 channels x 192 kHz, every channel of a channel-ID clip in its own speaker.
 
 ## Jellyfin user preferences
 

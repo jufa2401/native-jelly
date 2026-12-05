@@ -51,4 +51,11 @@ instead of loading a second one: it only switches HBR on and puts the lease node
 sandbox, and **Remove** puts DTS Enabler's settings back. Tested on an LG C1 (webOS 6) with a Sony STR-DN1080 and with an LG
 soundbar on eARC.
 
+**LG CX (webOS 5).** The CX makes the same audio write as the C1, so with an `earc_route` build for
+its kernel loaded (Mokto's [`earc_route`](https://github.com/Mokto/earc_route) release
+`cx-04.64.00-test.1`, firmware 04.64.00 only) and its `/dev/earc_route` node put in Native Jelly's
+sandbox by whoever loaded it, TrueHD and DTS go to the receiver as on a C1 with HBR. Native Jelly
+does not download that module, and without the node a CX behaves exactly as before (TrueHD converted
+to Dolby Digital). Tested on an OLED65CX6LA with an LG SN10YG soundbar on eARC.
+
 How each route works, for developers: [playback-settings.md](playback-settings.md).
