@@ -126,6 +126,11 @@ pub(crate) fn on() -> bool {
     ON.load(Ordering::Acquire)
 }
 
+/// Did [`silent_route`] switch the carrier off for this app run?
+pub(crate) fn silenced() -> bool {
+    UNAVAILABLE.load(Ordering::Acquire)
+}
+
 /// HBR is possible when the HBR support (`hbr_support`, or the companion app in `companion/hbr`)
 /// has put a valid `earc_route` lease node in this app's sandbox.
 pub(crate) fn hbr_available() -> bool {
