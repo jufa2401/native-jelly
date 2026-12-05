@@ -1726,6 +1726,8 @@ fn start_bufferfeed_inner(
             // `pump` falls back to the core if LG's DD+ route turns out not to be in pass-through.
             let carrier = dts_iec && crate::player::es_carrier::available();
             let hbr = if truehd { true } else { crate::player::es_carrier::set_on(carrier) };
+            // webOS 5 arms the carrier only with the HBR lease: without it, DTS keeps the PCM core.
+            let carrier = carrier && crate::player::es_carrier::on();
             if carrier {
                 log(&format!("start_bufferfeed: DTS-HD over the DD+ pass-through carrier ({})", if hbr { "HBR" } else { "192 kHz" }));
             }
