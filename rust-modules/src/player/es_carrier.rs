@@ -44,9 +44,19 @@ static ON: AtomicBool = AtomicBool::new(false);
 pub static nj_es_armed: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 /// Bursts and writes are HBR-sized (x [`HBR`]).
 static WIDE: AtomicBool = AtomicBool::new(false);
-/// `/dev/earc_route`, open while HBR is on: writing "2" leases eARC to renderer index 1 (LG's main
-/// decoder for this app); writing "0" or closing the file releases it.
+/// `/dev/earc_route`, open while HBR is on: writing `N + 1` leases eARC to renderer (audio
+/// decoder) index N; writing "0" or closing the file releases it.
 static LEASE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+/// The renderer index the held lease names.
+static LEASED_INDEX: AtomicU32 = AtomicU32::new(FIRST_GUESS);
+/// webOS 5 only: the decoder LG gave this app's last HBR playback, the next lease's guess (LG
+/// tends to hand the same free decoder out again).
+static LAST_DECODER: AtomicU32 = AtomicU32::new(FIRST_GUESS);
+/// Renderer index 1 ("2"): every webOS 6 lease, and webOS 5's guess until LG has named a decoder.
+/// The C1 measurements (Sony STR-DN1080, LG soundbar) all used it.
+const FIRST_GUESS: u32 = 1;
+/// earc_route takes "0" to "2", i.e. renderer indexes 0 and 1.
+const MAX_INDEX: u32 = 1;
 /// One queued chunk: `(offset, bytes)` segments, every other byte of the chunk is zero. Stored
 /// without the zero padding (a DTS-HD MA chunk carries about 7.7 KB, a TrueHD one at 5 Mb/s about
 /// 20 KB), so two minutes of read-ahead stay in the tens of MB.
@@ -169,11 +179,12 @@ fn release(lease: &mut Option<impl std::io::Write>) -> bool {
     true
 }
 
-/// Release whatever lease `slot` holds, then take a new one ("2": renderer index 1) when `want`.
-/// Answers `(taken, released)`.
+/// Release whatever lease `slot` holds, then take a new one for renderer `index` (written as
+/// `index + 1`) when `want`. Answers `(taken, released)`.
 fn switch_lease<F: std::io::Write>(
     slot: &mut Option<F>,
     want: bool,
+    index: u32,
     open: impl FnOnce() -> std::io::Result<F>,
 ) -> (bool, bool) {
     let released = release(slot);
@@ -184,18 +195,99 @@ fn switch_lease<F: std::io::Write>(
         return (false, released);
     }
     match open().and_then(|mut f| {
-        f.write_all(b"2")?;
+        f.write_all(lease_value(index).as_bytes())?;
         Ok(f)
     }) {
         Ok(f) => {
             *slot = Some(f);
-            crate::player::log("es_carrier: HBR on (earc_route lease for index 1)");
+            crate::player::log(&format!("es_carrier: HBR on (earc_route lease for index {index})"));
             (true, released)
         }
         Err(e) => {
             crate::player::log(&format!("es_carrier: HBR lease failed ({e}); 192 kHz stereo carrier"));
             (false, released)
         }
+    }
+}
+
+/// What the lease node is written for renderer `index`.
+fn lease_value(index: u32) -> String {
+    (index.min(MAX_INDEX) + 1).to_string()
+}
+
+/// Does a lease follow the audio decoder LG gives the playback? On webOS 5 (LG CX) it must: LG
+/// hands a playback whichever decoder is free (`Set audio index(resource-info) to N` in the
+/// kernel log, `{"type":"ADEC","portNumber":N}` in the player's resource callback; decoder 0
+/// after every fresh boot of an OLED65CX6LA, 04.64.00), and with the lease on the other one
+/// earc_route's mix-clear hook, which acts only when the lease names LG's main decoder, never
+/// fired: LG's connect bypassed a decoder that played nothing (`mixing 1 ... BYPASS(5)
+/// arc_bypass 1`, eARC underflow, silence). webOS 6 keeps the measured index 1: nothing there was
+/// measured with another index.
+fn follows_decoder(major: u32) -> bool {
+    major == LEASE_ONLY_MAJOR
+}
+
+/// The renderer index a new lease is taken with: on webOS 5 the decoder LG gave the last HBR
+/// playback (`last`), elsewhere always [`FIRST_GUESS`].
+fn lease_guess(major: u32, last: u32) -> u32 {
+    if follows_decoder(major) { last.min(MAX_INDEX) } else { FIRST_GUESS }
+}
+
+/// Point a held lease at renderer `port` by writing `port + 1` to the open node. earc_route's
+/// lease word is the last value written, so the lease never lapses in between (a "0" would end
+/// it mid-Load). `Ok(true)` when the index changed; nothing held or the same index: `Ok(false)`.
+fn retarget<F: std::io::Write>(slot: &mut Option<F>, from: u32, port: u32) -> std::io::Result<bool> {
+    let Some(f) = slot.as_mut() else { return Ok(false) };
+    if port == from {
+        return Ok(false);
+    }
+    if port > MAX_INDEX {
+        return Err(std::io::Error::other(format!("decoder {port} is outside the module's lease range 0..={MAX_INDEX}")));
+    }
+    f.write_all(lease_value(port).as_bytes())?;
+    Ok(true)
+}
+
+/// What a resource callback naming decoder `port` does to a held lease on firmware `major`:
+/// moved to `port` on webOS 5, untouched elsewhere. `Ok(true)` when it moved.
+fn follow_decoder<F: std::io::Write>(major: u32, slot: &mut Option<F>, from: u32, port: u32) -> std::io::Result<bool> {
+    if !follows_decoder(major) {
+        return Ok(false);
+    }
+    retarget(slot, from, port)
+}
+
+/// The audio decoder (`portNumber`) of the `ADEC` entry in the player's resource callback
+/// (`smp_cb type=17`): `{"context":"…","resourceList":[{"type":"VDEC","portNumber":0},
+/// {"type":"ADEC","portNumber":1}]}`.
+pub(crate) fn adec_port(resources: &[u8]) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_slice(resources).ok()?;
+    value.get("resourceList")?.as_array()?.iter().find_map(|r| {
+        (r.get("type")?.as_str()? == "ADEC").then(|| r.get("portNumber")?.as_u64()?.try_into().ok()).flatten()
+    })
+}
+
+/// The player's resource callback named its audio decoder. On webOS 5 a held lease moves to it
+/// (see [`follows_decoder`]); in the CX logs the callback came before LG's eARC connect, and a
+/// move after a connect takes effect at LG's next one. Elsewhere nothing changes.
+pub(crate) fn decoder_assigned(port: u32) {
+    let major = nj_platform::tv::device::info().major;
+    if !follows_decoder(major) {
+        return;
+    }
+    let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
+    if lease.is_none() {
+        return; // not an HBR playback
+    }
+    LAST_DECODER.store(port.min(MAX_INDEX), Ordering::Relaxed);
+    let from = LEASED_INDEX.load(Ordering::Acquire);
+    match follow_decoder(major, &mut *lease, from, port) {
+        Ok(false) => crate::player::log(&format!("es_carrier: LG gave this play audio decoder {port}, the leased index")),
+        Ok(true) => {
+            LEASED_INDEX.store(port, Ordering::Release);
+            crate::player::log(&format!("es_carrier: LG gave this play audio decoder {port}; lease moved from index {from} to {port}"));
+        }
+        Err(e) => crate::player::log(&format!("es_carrier: LG gave this play audio decoder {port}; lease left at index {from} ({e})")),
     }
 }
 
@@ -214,7 +306,9 @@ pub(crate) fn set_on(on: bool) -> bool {
         c.store(0, Ordering::Relaxed);
     }
     let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
-    let (wide, _released) = switch_lease(&mut *lease, on && hbr_available(), open_lease);
+    let guess = lease_guess(nj_platform::tv::device::info().major, LAST_DECODER.load(Ordering::Relaxed));
+    let (wide, _released) = switch_lease(&mut *lease, on && hbr_available(), guess, open_lease);
+    LEASED_INDEX.store(guess, Ordering::Release);
     drop(lease);
     WIDE.store(wide, Ordering::Release);
     TRUEHD.store(false, Ordering::Release);
@@ -790,13 +884,13 @@ mod tests {
         let node = Node::new("switch");
         let mut slot = None;
         // TrueHD starts: the lease is taken before the Load.
-        assert_eq!(super::switch_lease(&mut slot, true, || node.open()), (true, false), "HBR on");
+        assert_eq!(super::switch_lease(&mut slot, true, 1, || node.open()), (true, false), "HBR on");
         // The user picks the AC-3 track: engine::teardown, then a Load that is not routed via HBR.
-        assert_eq!(super::switch_lease(&mut slot, false, || node.open()), (false, true));
-        assert_eq!(super::switch_lease(&mut slot, false, || node.open()), (false, false), "the AC-3 Load takes no lease");
+        assert_eq!(super::switch_lease(&mut slot, false, 1, || node.open()), (false, true));
+        assert_eq!(super::switch_lease(&mut slot, false, 1, || node.open()), (false, false), "the AC-3 Load takes no lease");
         assert!(slot.is_none());
         // Back to TrueHD: leased again.
-        assert_eq!(super::switch_lease(&mut slot, true, || node.open()), (true, false));
+        assert_eq!(super::switch_lease(&mut slot, true, 1, || node.open()), (true, false));
         assert!(slot.is_some());
         drop(slot);
         assert_eq!(node.written(), "202", "released with an explicit 0, not only a close");
@@ -806,17 +900,17 @@ mod tests {
     fn a_seek_reload_on_truehd_releases_and_retakes_before_the_new_load() {
         let node = Node::new("seek");
         let mut slot = None;
-        assert_eq!(super::switch_lease(&mut slot, true, || node.open()), (true, false));
+        assert_eq!(super::switch_lease(&mut slot, true, 1, || node.open()), (true, false));
         // reload_at: teardown releases, start_bufferfeed takes it again; one step each.
-        assert_eq!(super::switch_lease(&mut slot, false, || node.open()), (false, true));
-        assert_eq!(super::switch_lease(&mut slot, true, || node.open()), (true, false));
+        assert_eq!(super::switch_lease(&mut slot, false, 1, || node.open()), (false, true));
+        assert_eq!(super::switch_lease(&mut slot, true, 1, || node.open()), (true, false));
         assert_eq!(node.written(), "202");
     }
 
     #[test]
     fn a_lease_that_cannot_be_taken_leaves_no_lease() {
         let mut slot: Option<std::fs::File> = None;
-        let r = super::switch_lease(&mut slot, true, || Err(std::io::Error::other("not the earc_route device")));
+        let r = super::switch_lease(&mut slot, true, 1, || Err(std::io::Error::other("not the earc_route device")));
         assert_eq!(r, (false, false));
         assert!(slot.is_none());
     }
@@ -841,6 +935,74 @@ mod tests {
         assert!(held.is_none());
         assert!(!super::release(&mut held), "nothing held, nothing released");
         assert_eq!(out, b"0");
+    }
+
+    /// The CX after a fresh boot: LG gives the player audio decoder 0, so the guessed lease ("2",
+    /// index 1) is moved to "1" on the same open file, with no "0" (release) in between.
+    #[test]
+    fn a_webos5_lease_guessed_for_decoder_1_moves_to_decoder_0() {
+        let node = Node::new("adec0");
+        let mut slot = None;
+        assert_eq!(super::switch_lease(&mut slot, true, super::lease_guess(5, 1), || node.open()), (true, false));
+        assert!(super::follow_decoder(5, &mut slot, 1, 0).unwrap());
+        assert_eq!(node.written(), "21", "the open lease now names renderer 0");
+        assert!(!super::follow_decoder(5, &mut slot, 0, 0).unwrap(), "a repeated callback writes nothing");
+        assert!(super::release(&mut slot));
+        assert_eq!(node.written(), "210");
+        // The next webOS 5 play guesses the decoder LG gave last time: decoder 0 is taken as "1".
+        assert_eq!(super::lease_guess(5, 0), 0);
+        assert_eq!(super::lease_guess(5, 9), 1, "never an index the module refuses");
+    }
+
+    /// webOS 6 (LG C1): every HBR measurement used renderer index 1, so a lease there stays "2"
+    /// whatever decoder the resource callback names, and the next lease is "2" again.
+    #[test]
+    fn a_webos6_lease_stays_on_index_1_after_a_callback_naming_decoder_0() {
+        let node = Node::new("webos6");
+        let mut slot = None;
+        assert_eq!(super::lease_guess(6, 0), 1, "the last webOS 5 decoder never steers a webOS 6 lease");
+        assert_eq!(super::switch_lease(&mut slot, true, super::lease_guess(6, 0), || node.open()), (true, false));
+        assert!(!super::follow_decoder(6, &mut slot, 1, 0).unwrap(), "smp_cb type=17 naming ADEC 0");
+        assert!(!super::follow_decoder(6, &mut slot, 1, 1).unwrap());
+        assert_eq!(node.written(), "2");
+        for major in [0, 4, 6, 7, 10, 25] {
+            assert!(!super::follows_decoder(major), "webOS {major}");
+            assert_eq!(super::lease_guess(major, 0), 1, "webOS {major}");
+        }
+        assert!(super::follows_decoder(5));
+    }
+
+    #[test]
+    fn a_decoder_outside_the_lease_range_or_no_lease_writes_nothing() {
+        let node = Node::new("adec2");
+        let mut slot = None;
+        super::switch_lease(&mut slot, true, 1, || node.open());
+        assert!(super::follow_decoder(5, &mut slot, 1, 2).is_err(), "the module takes renderer 0 and 1 only");
+        assert_eq!(node.written(), "2");
+        let mut none: Option<std::fs::File> = None;
+        assert!(!super::follow_decoder(5, &mut none, 1, 0).unwrap(), "an AC-3 play has no lease to move");
+        assert_eq!(super::lease_value(0), "1");
+        assert_eq!(super::lease_value(1), "2");
+        assert_eq!(super::lease_value(7), "2", "never a value the module refuses");
+    }
+
+    #[test]
+    fn the_resource_callback_names_the_audio_decoder() {
+        // Verbatim payloads from the CX's player log (smp_cb type=17).
+        let adec0 = br#"{"context":"_0SO0r2EjaXReOO","resourceList":[{"type":"VDEC","portNumber":0},{"type":"ADEC","portNumber":0}]}"#;
+        assert_eq!(super::adec_port(adec0), Some(0));
+        let adec1 = br#"{"context":"x","resourceList":[{"type":"ADEC","portNumber":1},{"type":"VDEC","portNumber":0}]}"#;
+        assert_eq!(super::adec_port(adec1), Some(1));
+        for other in [
+            &br#"{"context":"x","resourceList":[{"type":"VDEC","portNumber":0}]}"#[..],
+            br#"{"context":"x","resourceList":[{"type":"ADEC"}]}"#,
+            br#"{"context":"x","resourceList":[{"type":"ADEC","portNumber":-1}]}"#,
+            br#"{"loadCompleted":true}"#,
+            b"1",
+            b"",
+        ] {
+            assert_eq!(super::adec_port(other), None, "{}", String::from_utf8_lossy(other));
+        }
     }
 
     #[test]

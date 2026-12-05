@@ -2300,6 +2300,13 @@ fn sf_on_event_inner(ty: c_int, num: i64, s: *const c_char, scope: shared::Event
                 .collect()
         };
         log(&format!("smp_cb type={ty} num={num} str={preview}"));
+        // The player's resources (type 17, below the 0x1c numbering shift): on webOS 5 an HBR lease
+        // follows the audio decoder LG gave this playback (`es_carrier::decoder_assigned`).
+        if ty == 17 {
+            if let Some(port) = crate::player::es_carrier::adec_port(preview.as_bytes()) {
+                crate::player::es_carrier::decoder_assigned(port);
+            }
+        }
         // The video sink's own frame counters, forwarded by libpf every 200 ms (see the payload
         // note in engine.rs: `streamQualityInfo` / `streamQualityInfoNonFlushable`). Logged under
         // a firmware-independent name because these two sit ABOVE the 0x1c point where the
