@@ -2,11 +2,15 @@
 //! lease, which LG itself does not do.
 //!
 //! Measured on an OLED65CX6LA (04.64.00) with an LG SN10YG on eARC (kernel log lines in the tests):
-//! - **First HBR play after the module came up is silent.** LG skips the leased connect when its
-//!   eARC output already sits on an ES renderer with the same encoded type (6, which LG also uses
-//!   for this bar's DD+), so `irqout_init: start earc` never runs and the eARC IRQ output underflows
-//!   (`earc: underflow` every 2 s) for the whole session. A connect that LG really runs while the
-//!   lease is held fixes it (a fresh app start, or LG re-running its eARC setup mid-play).
+//! - **A leased play whose eARC output is already running is silent.** LG does run the full leased
+//!   connect (`AUDIO_ConnectOutputIndex ... connectDev:eren0(70000), output:3`), but its eARC
+//!   transmitter is still running from LG's own unleased start (boot, or a Sound Out toggle without
+//!   the lease) and refuses to start again for the lease (`ARC START Error - ARC is already
+//!   Running`), so `irqout_init: start earc` never runs for it and the eARC IRQ output underflows
+//!   (`earc: underflow` every 2 s) for the whole session. Only an eARC off/on while the lease is
+//!   held restarts it (the Sound Out toggle below; LG re-running its eARC setup mid-play also does).
+//!   It is not LG's connect dedupe: that skips only its own unleased `mas0` connect, never the
+//!   leased `eren` one (earc_route-fix FIX-NOTES, 2026-12-06).
 //! - **After a reboot LG can be left mixing** (`_earc_connect_output ... encoderOutput NONE(0)
 //!   arc_bypass 0`): eARC carries LG's PCM mix instead of the bitstream, so every HBR play is silent.
 //!   Sound Out -> TV speaker -> HDMI eARC restored `BYPASS(5) arc_bypass 1`.
@@ -106,12 +110,6 @@ static LEAVE_PENDING: AtomicU32 = AtomicU32::new(0);
 /// The lease parameter of the earc_route module: a quit's handed-off toggle runs only while no
 /// lease is held.
 const LEASE_PARAM: &str = "/sys/module/earc_route/parameters/lease";
-/// The module's own fix for LG's eARC connect dedupe (earc_route `dedupe_reset`, on by default in
-/// builds that have it) and its counter of connects it turned into full ones.
-const DEDUPE_RESET_PARAM: &str = "/sys/module/earc_route/parameters/dedupe_reset";
-const DEDUPE_RESETS_PARAM: &str = "/sys/module/earc_route/parameters/dedupe_resets";
-/// `dedupe_resets` when the current lease was taken or moved; `u32::MAX` = not readable.
-static DEDUPE_AT_LEASE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// How long after a released lease a leave toggle in the foreground waits for the next Load to
 /// start (a track switch reloads at once; opening the stream can take a few seconds).
 const SWITCH_WAIT: Duration = Duration::from_secs(4);
@@ -158,7 +156,6 @@ pub(crate) fn lease_changed(taken: bool, released: bool) {
     let started = Instant::now();
     if taken {
         *LEASE_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(started);
-        DEDUPE_AT_LEASE.store(module_param(DEDUPE_RESETS_PARAM).unwrap_or(u32::MAX), Ordering::Release);
     }
     if job == Job::Leave {
         LEAVE_PENDING.store(generation, Ordering::Release);
@@ -192,7 +189,6 @@ fn released_lease(taken: bool, released: bool) -> bool {
 /// made to connect again while the corrected lease is held.
 pub(crate) fn lease_moved() {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    DEDUPE_AT_LEASE.store(module_param(DEDUPE_RESETS_PARAM).unwrap_or(u32::MAX), Ordering::Release);
     if !applies() {
         return;
     }
@@ -305,12 +301,6 @@ fn check(generation: u32, started: Instant, first: Duration, reason: &str, reloa
         match judge(&lines, t0, reload) {
             Verdict::Fine(NOTHING_YET | ONE_UNDERFLOW) if attempt == 0 => continue,
             Verdict::Fine(why) => crate::player::log(&format!("earc reconnect: not needed ({why})")),
-            Verdict::Reconnect(why) if attempt == 0 && module_reset_dedupe() => {
-                crate::player::log(&format!(
-                    "earc reconnect: {why}, but the module reset LG's connect dedupe for this lease (dedupe_reset=1, dedupe_resets rose); no Sound Out toggle, looking again"
-                ));
-                continue;
-            }
             Verdict::Reconnect(why) => {
                 if start_toggle(generation, false) {
                     crate::player::log(&format!("earc reconnect: {why}; reconnecting LG's eARC output while leased"));
@@ -322,26 +312,6 @@ fn check(generation: u32, started: Instant, first: Duration, reason: &str, reloa
         }
         return;
     }
-}
-
-/// A number from the earc_route module's parameters, when the sandbox can read it.
-fn module_param(path: &str) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-/// Did the module itself make LG run the full connect for the current lease? Then a first-play or
-/// lease-moved check does not toggle on its first look: the module's `dedupe_reset` is on and its
-/// `dedupe_resets` counter rose since the lease was taken or moved. It looks again [`SETTLE`] later
-/// and toggles only if the output still starves (the fallback). Without that (an older module, the
-/// parameters not readable from the sandbox, or the module did not act) the check toggles as before.
-fn module_reset_dedupe() -> bool {
-    let before = DEDUPE_AT_LEASE.load(Ordering::Acquire);
-    module_handled(module_param(DEDUPE_RESET_PARAM), (before != u32::MAX).then_some(before), module_param(DEDUPE_RESETS_PARAM))
-}
-
-/// Pure, for the tests.
-pub(crate) fn module_handled(reset: Option<u32>, before: Option<u32>, now: Option<u32>) -> bool {
-    reset == Some(1) && matches!((before, now), (Some(b), Some(n)) if n > b)
 }
 
 /// One more look after a reconnect toggle under the lease, logged only: did LG start its eARC
@@ -681,6 +651,24 @@ mod tests {
         assert_eq!(judge(MIXING, 460.0, false), Verdict::Reconnect("LG connected eARC without bypass (mixing)"));
     }
 
+    /// 0.12.92, first play of the boot (tv-run-092.log): LG ran the FULL leased connect twice
+    /// (`connectDev:eren0(70000)`, `BYPASS(5) mixing 0`), its transmitter refused to start again
+    /// (`ARC is already Running`) and the output underflowed. A full connect is no cure, so the
+    /// verdict rests on the underflow, whatever connect lines surround it.
+    #[test]
+    fn a_full_leased_connect_onto_a_running_output_still_asks_for_a_reconnect() {
+        let lines = [
+            "[  333.509070] aud_imc      NOT (01478:01478) aud1                     1238:  322.288322]          mod_arc 0x604b75b0 ERR                _ArcCmd_Start. 417: ARC START Error - ARC is already Running. 2",
+            "[  333.509696] aud_imc      NOT (01478:01478) aud1                     1238:  322.288911]          irq_out 0x604ab568 NOT                 do_underflow. 344: (ignored:  0)      earc: underflow..",
+            "[  333.509781] aud_master   NOT (01780:01780) AUDIO_ConnectOutputIndex 1750: connectDev:eren0(70000), output:3, SE:0, DAP:0, VX:0, AISE:0",
+            "[  333.509791] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 1 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+            "[  333.562658] aud_imc      NOT (01478:01478) aud1                     1238:  322.341911]          mod_arc 0x604b75b0 ERR                _ArcCmd_Start. 417: ARC START Error - ARC is already Running. 2",
+            "[  333.563559] aud_master   NOT (01780:01780) AUDIO_ConnectOutputIndex 1750: connectDev:eren0(70000), output:3, SE:0, DAP:0, VX:0, AISE:0",
+            "[  333.563569] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+        ];
+        assert_eq!(judge(&lines, 333.0, false), Verdict::Reconnect("the eARC output underflows"));
+    }
+
     #[test]
     fn lines_from_before_the_lease_are_ignored() {
         assert_eq!(judge(SILENT_FIRST, 70.0, false), Verdict::Fine("no underflow and no mixing connect"));
@@ -908,16 +896,6 @@ mod tests {
         assert_eq!(leave_action(true, unleased_start_since(stop)), LeaveAction::Park);
         // Home instead: the app is in the background, toggle now.
         assert_eq!(leave_action(false, false), LeaveAction::Now);
-    }
-
-    #[test]
-    fn the_modules_dedupe_reset_replaces_the_first_play_toggle_only_when_it_acted() {
-        use super::module_handled;
-        assert!(module_handled(Some(1), Some(4), Some(5)), "on, and it turned this lease's connect into a full one");
-        assert!(!module_handled(Some(1), Some(5), Some(5)), "on, but it did not act for this lease: toggle as before");
-        assert!(!module_handled(Some(0), Some(4), Some(5)), "switched off");
-        assert!(!module_handled(None, None, None), "an older module, or /sys not readable in the sandbox");
-        assert!(!module_handled(Some(1), None, Some(5)), "no count from when the lease was taken");
     }
 
     #[test]
