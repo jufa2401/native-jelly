@@ -54,8 +54,13 @@ soundbar on eARC.
 **LG CX (webOS 5).** The CX makes the same audio write as the C1, so with an `earc_route` build for
 its kernel loaded (Mokto's [`earc_route`](https://github.com/Mokto/earc_route) release
 `cx-04.64.00-test.1`, firmware 04.64.00 only) and its `/dev/earc_route` node put in Native Jelly's
-sandbox by whoever loaded it, TrueHD and DTS go to the receiver as on a C1 with HBR. Native Jelly
+sandbox by whoever loaded it, TrueHD goes to the receiver as on a C1 with HBR. DTS takes the same
+route; on a CX it was only measured in a debug build on the 192 kHz stereo carrier, which webOS 5
+release builds never use, and not yet with HBR. Native Jelly
 does not download that module, and without the node a CX behaves exactly as before (TrueHD converted
-to Dolby Digital). Tested on an OLED65CX6LA with an LG SN10YG soundbar on eARC.
+to Dolby Digital). Tested on an OLED65CX6LA with an LG SN10YG soundbar on eARC. Known problem on the
+CX: a leased play can stay silent when LG's eARC output is already running as the lease is taken
+(the kernel logs `ARC START Error - ARC is already Running`, then `earc: underflow`); switching
+Sound Out away from HDMI eARC and back during the play recovered it in testing.
 
 How each route works, for developers: [playback-settings.md](playback-settings.md).
