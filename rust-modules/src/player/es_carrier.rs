@@ -14,7 +14,8 @@
 //! carrier chunks ([`Mat`]). [`nj_es_swap`] points each LG write at the next queued chunk, so the
 //! receiver gets the bitstream while LG keeps timing, A/V sync, pause and seek exactly as for a DD+
 //! title. With the HBR lease ([`set_on`]) LG runs the link at 8 channels x 192 kHz and every chunk is
-//! four times larger. Tested on an LG C1 (webOS 6) with a Sony STR-DN1080.
+//! four times larger. Tested on an LG C1 (webOS 6) with a Sony STR-DN1080, and with HBR on an LG CX
+//! (webOS 5, firmware 04.64.00) with an LG SN10YG soundbar ([`LEASE_ONLY_MAJOR`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -78,19 +79,33 @@ static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// and `src/es_swap.c` never reads an argument.
 const MEASURED_MAJOR: u32 = 6;
 
-/// May this playback use the carrier at all? Only on the measured firmware, and not after
-/// [`silent_route`] found LG's DD+ route not in pass-through this app run.
+/// webOS 5 (LG CX, 2020) still runs liblxa and libkadaptor in process and makes the same ES write
+/// (measured on an OLED65CX6LA, firmware 04.64.00: request `0x40285207`, word 8 = 1, 24576-byte
+/// IEC 61937 bursts every 32 ms). It gets the carrier only with HBR: when an `earc_route` build for
+/// its kernel has put a valid lease node in this sandbox (the root that loaded it vouches for the
+/// TV), never on the stereo carrier alone.
+const LEASE_ONLY_MAJOR: u32 = 5;
+
+/// May this playback use the carrier at all? Only on firmware whose write was measured, and not
+/// after [`silent_route`] found LG's DD+ route not in pass-through this app run.
 pub(crate) fn available() -> bool {
-    firmware_measured(nj_platform::tv::device::info().major) && !UNAVAILABLE.load(Ordering::Acquire)
+    let major = nj_platform::tv::device::info().major;
+    carrier_allowed(major, major == LEASE_ONLY_MAJOR && hbr_available()) && !UNAVAILABLE.load(Ordering::Acquire)
 }
 
-/// Is this the firmware the carrier (and the HBR module, built for its kernel) was measured on?
+/// Is this the firmware the downloadable HBR module (built for the C1's kernel) and the stereo
+/// carrier were measured on? Gates the Settings row that installs that module.
 pub(crate) fn carrier_firmware() -> bool {
     firmware_measured(nj_platform::tv::device::info().major)
 }
 
 fn firmware_measured(major: u32) -> bool {
     major == MEASURED_MAJOR
+}
+
+/// The carrier's gate: the measured firmware, or webOS 5 with a valid HBR lease node.
+fn carrier_allowed(major: u32, lease: bool) -> bool {
+    firmware_measured(major) || (major == LEASE_ONLY_MAJOR && lease)
 }
 
 /// Is the carrier on for the playback being started?
@@ -568,8 +583,17 @@ mod tests {
     fn the_carrier_runs_only_on_the_firmware_its_write_was_measured_on() {
         assert!(super::firmware_measured(6), "LG C1, webOS 6: the measured ES-renderer write");
         for major in [0, 3, 4, 5, 7, 10, 25] {
-            assert!(!super::firmware_measured(major), "webOS {major}: never arm the ioctl hook");
+            assert!(!super::firmware_measured(major), "webOS {major}: the HBR download is not offered");
         }
+        for lease in [false, true] {
+            assert!(super::carrier_allowed(6, lease), "webOS 6 arms with or without the lease");
+            for major in [0, 3, 4, 7, 10, 25] {
+                assert!(!super::carrier_allowed(major, lease), "webOS {major}: never arm the ioctl hook");
+            }
+        }
+        // webOS 5 (LG CX): the same ES write, armed only with an earc_route lease node (HBR).
+        assert!(super::carrier_allowed(5, true), "webOS 5 with the HBR lease node");
+        assert!(!super::carrier_allowed(5, false), "webOS 5 never uses the stereo carrier alone");
     }
 
     /// The carrier is process-global state (one LG ES renderer per process); tests that touch it
