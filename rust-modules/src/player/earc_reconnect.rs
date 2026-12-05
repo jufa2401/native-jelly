@@ -72,8 +72,15 @@ const RESTORE_AFTER: Duration = Duration::from_secs(10);
 /// ([`Toggle::running`]); the script bounds itself to well under `root_exec`'s 60 s, so that flag
 /// covers the whole run.
 const SCRIPT: &str = include_str!("../../../companion/hbr/earc-reconnect.sh");
-/// The kernel-log lines the verdict reads, with the uptime they are measured against.
-const PROBE: &str = "cut -d' ' -f1 /proc/uptime; dmesg | grep -E 'start earc|earc: underflow|_earc_connect_output' | tail -n 120";
+/// The kernel-log lines the verdict reads, and "now" on the kernel log's own clock: a marker line
+/// written to `/dev/kmsg` just before the read carries the printk stamp of that moment. `/proc/uptime`
+/// (CLOCK_BOOTTIME) keeps counting through a suspend while printk stamps do not, so after the first
+/// standby an uptime-based "now" lands after every new line and nothing would ever be judged. The
+/// uptime stays as the first line, only for when the marker cannot be written.
+const PROBE: &str = "cut -d' ' -f1 /proc/uptime; m=nj-earc-probe-$$; echo \"$m\" >/dev/kmsg 2>/dev/null; \
+     dmesg | grep -E \"start earc|earc: underflow|_earc_connect_output|$m\" | tail -n 120";
+/// The marker [`PROBE`] writes to the kernel log.
+const MARKER: &str = "nj-earc-probe-";
 
 /// Bumped on every lease change, so a worker whose lease is gone does nothing.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
@@ -257,12 +264,13 @@ fn check(generation: u32, started: Instant, first: Duration, reason: &str) {
                 return;
             }
         };
-        let Some((uptime, lines)) = parse_probe(&reply) else {
+        let Some((now, lines)) = parse_probe(&reply) else {
             crate::player::log("earc reconnect: unreadable kernel log reply; nothing done");
             return;
         };
         // The lease's moment on the kernel clock, a little early so LG's first connect line counts.
-        let t0 = uptime - started.elapsed().as_secs_f64() - 0.5;
+        // `Instant` is CLOCK_MONOTONIC, which, like printk's clock, stops during a suspend.
+        let t0 = now - started.elapsed().as_secs_f64() - 0.5;
         match judge(&lines, t0) {
             Verdict::Fine(NOTHING_YET) if attempt == 0 => continue,
             Verdict::Fine(why) => crate::player::log(&format!("earc reconnect: not needed ({why})")),
@@ -288,11 +296,11 @@ fn verify(generation: u32, toggled: Instant, reason: &str) {
         return;
     }
     let reply = nj_platform::tv::root_exec(PROBE).unwrap_or_default();
-    let Some((uptime, lines)) = parse_probe(&reply) else {
+    let Some((now, lines)) = parse_probe(&reply) else {
         crate::player::log(&format!("earc reconnect: after the {reason} toggle: kernel log not readable"));
         return;
     };
-    let t0 = uptime - toggled.elapsed().as_secs_f64() - 0.5;
+    let t0 = now - toggled.elapsed().as_secs_f64() - 0.5;
     crate::player::log(&format!("earc reconnect: after the {reason} toggle: {}", after_toggle(&judge(&lines, t0))));
 }
 
@@ -491,11 +499,14 @@ fn restore() {
     crate::player::log("earc reconnect: Sound Out could not be put back to HDMI eARC; set it in the TV's settings");
 }
 
-/// The probe's answer: the uptime line, then the kernel-log lines.
+/// The probe's answer: "now" on the kernel log's clock (the stamp of [`PROBE`]'s marker line, or
+/// the uptime line when no marker made it into the log), and the kernel-log lines without the marker.
 pub(crate) fn parse_probe(reply: &str) -> Option<(f64, Vec<&str>)> {
     let mut lines = reply.lines();
     let uptime = lines.next()?.trim().parse::<f64>().ok()?;
-    Some((uptime, lines.collect()))
+    let (markers, rest): (Vec<&str>, Vec<&str>) = lines.partition(|l| l.contains(MARKER));
+    let now = markers.last().and_then(|l| stamp(l)).unwrap_or(uptime);
+    Some((now, rest))
 }
 
 /// [`judge`]'s answer when the log shows neither a problem nor LG's own start.
@@ -603,6 +614,25 @@ mod tests {
         assert_eq!(judge(SILENT_FIRST, 70.0), Verdict::Fine("no underflow and no mixing connect"));
         assert_eq!(judge(MIXING, 461.0), Verdict::Fine("no underflow and no mixing connect"));
         assert_eq!(judge(&["no stamp: earc: underflow", "[garbage] earc: underflow"], 0.0), Verdict::Fine("no underflow and no mixing connect"));
+    }
+
+    /// After a suspend, /proc/uptime runs ahead of the printk clock by the time asleep: the marker's
+    /// stamp, not the uptime, is "now", so the lease's lines are still judged.
+    #[test]
+    fn now_comes_from_the_kernel_log_so_a_suspend_does_not_hide_the_lines() {
+        let reply = "4123.45\n\
+            [  333.509696] aud_imc NOT (01478:01478) aud1 irq_out 0x604ab568 NOT do_underflow. 344: (ignored:  0)      earc: underflow..\n\
+            [  333.563569] alsa_sndout NOT (01780:01780) _earc_connect_output 2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1\n\
+            [  338.200000] nj-earc-probe-1234\n";
+        let (now, lines) = parse_probe(reply).unwrap();
+        assert_eq!(now, 338.2, "the marker's stamp, not the uptime (3785 s of suspend)");
+        assert_eq!(lines.len(), 2, "the marker is not a log line to judge");
+        // The check 5 s after the lease: t0 = now - 5 - 0.5.
+        assert_eq!(judge(&lines, now - 5.5), Verdict::Reconnect("the eARC output underflows"));
+        // With the uptime as "now" the same lines would all fall before t0.
+        assert_eq!(judge(&lines, 4123.45 - 5.5), Verdict::Fine("no underflow and no mixing connect"));
+        // No marker (kmsg not writable): the uptime is the fallback.
+        assert_eq!(parse_probe("12.5\n[ 1.0] a\n").unwrap().0, 12.5);
     }
 
     #[test]
