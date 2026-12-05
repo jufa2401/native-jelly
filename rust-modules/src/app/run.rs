@@ -767,8 +767,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
     }
     if et == SDL_QUIT {
         app.running = false;
-        // LG CX HBR: a leave toggle parked by a stop in the foreground runs on the way out.
-        crate::player::earc_reconnect::app_backgrounded();
+        // LG CX HBR: a parked leave toggle is handed to root by `shutdown` (earc_reconnect::on_quit).
     } else if et == 0x103 || et == 0x104 {
         // WILL/DID ENTER BACKGROUND
         log(&format!(
@@ -2948,6 +2947,9 @@ pub(crate) unsafe fn shutdown(
     // resume point the user just earned is silently dropped. Same cost the old inline call
     // paid, except now it is paid once at exit instead of on every BACK out of a movie.
     crate::route::drain_scrobble();
+    // LG CX HBR (local build): the stop above ended the lease; a leave toggle parked or still waiting
+    // would die with this process, so it is handed to root now (one exec that returns at once).
+    crate::player::earc_reconnect::on_quit();
     // The stop's `Unload` runs off-frame; the process must not exit inside it, nor with the object
     // it is releasing left undestroyed. The wait is bounded, and a worker still inside firmware (an
     // overdue `Unload`, or a timed-out Load's media thread) means the display must not be torn down

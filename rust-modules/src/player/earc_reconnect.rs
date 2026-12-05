@@ -87,6 +87,12 @@ static PENDING_LEAVE: AtomicU32 = AtomicU32::new(0);
 /// AC-3 track after a switch from TrueHD, another title): a leave toggle of that generation runs
 /// at once instead of being parked.
 static UNLEASED_START: AtomicU32 = AtomicU32::new(0);
+/// The generation of a leave job that has neither toggled nor parked yet; 0 = none. Quitting hands
+/// it to the root side ([`on_quit`]).
+static LEAVE_PENDING: AtomicU32 = AtomicU32::new(0);
+/// The lease parameter of the earc_route module: a quit's handed-off toggle runs only while no
+/// lease is held.
+const LEASE_PARAM: &str = "/sys/module/earc_route/parameters/lease";
 /// How long after a released lease a leave toggle in the foreground waits for the next Load to
 /// start (a track switch reloads at once; opening the stream can take a few seconds).
 const SWITCH_WAIT: Duration = Duration::from_secs(4);
@@ -133,6 +139,9 @@ pub(crate) fn lease_changed(taken: bool, released: bool) {
     let started = Instant::now();
     if taken {
         *LEASE_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(started);
+    }
+    if job == Job::Leave {
+        LEAVE_PENDING.store(generation, Ordering::Release);
     }
     if !applies() {
         return;
@@ -314,6 +323,9 @@ fn leave(generation: u32) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    if LEAVE_PENDING.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return; // the quit took it ([`on_quit`])
+    }
     match leave_action(FOREGROUND.load(Ordering::Acquire), unleased_start_since(generation)) {
         LeaveAction::Now => leave_toggle(generation),
         LeaveAction::Park if parks(generation) => crate::player::log(
@@ -353,14 +365,46 @@ fn take_parked(foreground: &AtomicBool, pending: &AtomicU32) -> Option<u32> {
     Some(pending.swap(0, Ordering::AcqRel)).filter(|&g| g != 0)
 }
 
-/// The app lost the screen (SDL will/did enter background, or quit): run a leave toggle that a stop
-/// in the foreground parked, unless a lease taken since made it stale ([`start_toggle`]).
+/// The app lost the screen (SDL will/did enter background; a quit goes through [`on_quit`]): run a
+/// leave toggle that a stop in the foreground parked, unless a lease taken since made it stale
+/// ([`start_toggle`]).
 pub(crate) fn app_backgrounded() {
     let Some(generation) = take_parked(&FOREGROUND, &PENDING_LEAVE) else { return };
     if !applies() {
         return;
     }
     let _ = nj_base::task::spawn_small("earc reconnect", move || leave_toggle(generation));
+}
+
+/// The app is quitting (`app::run::shutdown`, after the playback stopped and its lease ended): a
+/// leave toggle that is parked or still waiting would die with the process, so it is handed to the
+/// root side instead. One root exec starts a detached shell that waits 2 s (the process is gone by
+/// then), checks that no lease is held, and runs the toggle; the exec itself returns at once.
+pub(crate) fn on_quit() {
+    let parked = PENDING_LEAVE.swap(0, Ordering::AcqRel);
+    let waiting = LEAVE_PENDING.swap(0, Ordering::AcqRel);
+    let Some(generation) = quit_handoff(parked, waiting) else { return };
+    if !current(generation) || !applies() {
+        return;
+    }
+    GENERATION.fetch_add(1, Ordering::AcqRel); // an in-process leave job finds itself stale
+    match nj_platform::tv::root_exec(&handoff_command(SCRIPT, LEASE_PARAM, 2)) {
+        Ok(_) => crate::player::log("earc reconnect: quitting; the leave toggle runs as root in 2 s"),
+        Err(e) => crate::player::log(&format!("earc reconnect: quitting; leave toggle not handed off ({e})")),
+    }
+}
+
+/// The leave generation a quit must hand off: a parked toggle, else one still waiting. Pure.
+pub(crate) fn quit_handoff(parked: u32, waiting: u32) -> Option<u32> {
+    [parked, waiting].into_iter().find(|&g| g != 0)
+}
+
+/// The root command a quit sends: a detached subshell that outlives this process, waits `delay`
+/// seconds, skips when a lease is held, then runs the script for `leave-hbr`.
+pub(crate) fn handoff_command(script: &str, lease_param: &str, delay: u32) -> String {
+    format!(
+        "(\ntrap '' HUP\nsleep {delay}\n[ \"$(cat {lease_param} 2>/dev/null)\" = 0 ] || exit 0\nNJ_REASON=leave-hbr\n{script}\n) </dev/null >/dev/null 2>&1 &\necho \"reconnect: handed off\"\n"
+    )
 }
 
 /// The app has the screen again (SDL will/did enter foreground).
@@ -734,6 +778,55 @@ mod tests {
     }
 
     #[test]
+    fn a_quit_hands_a_parked_or_waiting_leave_toggle_to_root() {
+        assert_eq!(super::quit_handoff(7, 0), Some(7), "parked by a stop in the foreground");
+        assert_eq!(super::quit_handoff(0, 8), Some(8), "the quit's own stop: its leave job is still waiting");
+        assert_eq!(super::quit_handoff(0, 0), None, "nothing to do");
+        let _g = TOGGLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        super::lease_changed(true, false);
+        super::lease_changed(false, true); // shutdown's stop_bufferfeed ends the lease
+        let g = super::GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(super::LEAVE_PENDING.load(std::sync::atomic::Ordering::Acquire), g);
+        super::on_quit(); // host: applies() is false, so nothing is executed
+        assert_eq!(super::LEAVE_PENDING.load(std::sync::atomic::Ordering::Acquire), 0, "taken by the quit");
+    }
+
+    /// The handed-off command returns at once and the detached run toggles after it, but only
+    /// while no lease is held.
+    #[cfg(unix)]
+    #[test]
+    fn the_quit_handoff_returns_at_once_and_toggles_later() {
+        for shell in script::shells() {
+            for (lease, toggles) in [("0", true), ("2", false)] {
+                let b = script::Bench::new(&format!("handoff{lease}"));
+                let param = b.dir.join("lease");
+                std::fs::write(&param, lease).unwrap();
+                let command = super::handoff_command(&b.script(), &param.display().to_string(), 1);
+                let started = std::time::Instant::now();
+                let out = b.run_command(&shell, &command);
+                assert!(out.contains("handed off"), "{shell:?}: {out}");
+                assert!(started.elapsed() < std::time::Duration::from_millis(900), "{shell:?}: the exec does not wait");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !b.state().join("log").exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if toggles {
+                    while !std::fs::read_to_string(b.state().join("log")).unwrap_or_default().contains("done")
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    let log = std::fs::read_to_string(b.state().join("log")).unwrap_or_default();
+                    assert!(log.contains("[leave-hbr] done"), "{shell:?}: {log}");
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    assert!(!b.dir.join("calls").exists(), "{shell:?}: a lease is held: no toggle");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_replay_makes_a_parked_leave_toggle_stale() {
         let _g = TOGGLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         super::lease_changed(true, false); // first play
@@ -833,15 +926,20 @@ exit 0
             }
             /// Runs the script under `shell` with `NJ_REASON=reason`; its stdout.
             pub fn run(&self, shell: &Path, reason: &str) -> String {
+                self.run_with(shell, &self.script(), Some(reason))
+            }
+            /// Runs `command` under `shell` as the root exec would; its stdout.
+            pub fn run_command(&self, shell: &Path, command: &str) -> String {
+                self.run_with(shell, command, None)
+            }
+            fn run_with(&self, shell: &Path, command: &str, reason: Option<&str>) -> String {
                 let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
-                let out = Command::new(shell)
-                    .arg("-c")
-                    .arg(self.script())
-                    .env("PATH", path)
-                    .env("STUB_DIR", &self.dir)
-                    .env("NJ_REASON", reason)
-                    .output()
-                    .unwrap();
+                let mut c = Command::new(shell);
+                c.arg("-c").arg(command).env("PATH", path).env("STUB_DIR", &self.dir).env_remove("NJ_REASON");
+                if let Some(reason) = reason {
+                    c.env("NJ_REASON", reason);
+                }
+                let out = c.output().unwrap();
                 String::from_utf8_lossy(&out.stdout).into_owned()
             }
         }
