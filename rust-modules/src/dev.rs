@@ -399,6 +399,13 @@ pub(crate) fn playback_quality_override() -> Option<crate::catalog::session::Pla
     parse_playback_quality(&value)
 }
 
+/// cx-webos5-probe: `nativejelly-dtspass` turns "DTS to receiver" on for this boot only, in memory
+/// like `quality`, so a headless run can play a DTS title through the carrier without writing the
+/// owner's saved setting. Always `false` in a release build (`devtrig::flag`).
+pub(crate) fn dts_passthrough_override() -> bool {
+    nj_base::devtrig::flag("dtspass")
+}
+
 /// The inverse of [`parse_playback_quality`], and it lives here so the two cannot drift.
 ///
 /// The log line a test greps must carry the SAME string the trigger accepts. `Quality::label()`

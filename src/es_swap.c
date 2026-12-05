@@ -85,8 +85,8 @@ static void trace(int fd, unsigned long req, const unsigned *w, int ret) {
         trace_line(line, snprintf(line, sizeof line, "ioctl R fd=%d req=0x%08lx n=%u ret=%d armed=%d\n", fd, req, count,
                                   ret, nj_es_armed));
     } else {
-        /* The burst header LG wrote (IEC 61937 Pa Pb Pc Pd + the first payload bytes), read from
-         * this process's own buffer, as the kernel just did. */
+        /* The burst header the kernel just copied (IEC 61937 Pa Pb Pc Pd + the first payload
+         * bytes): LG's own, or the chunk nj_es_swap pointed the write at. */
         const unsigned char *b = (const unsigned char *)(unsigned long)w[0];
         char head[3 * 16 + 1] = "-";
         if (b && w[2] >= 16)
@@ -124,9 +124,11 @@ int ioctl(int fd, unsigned long req, ...) {
     if (es)
         nj_es_swap(w);
     int ret = (int)syscall(SYS_ioctl, fd, req, arg);
-    if (es)
-        nj_es_swap_done(w, ret);
+    /* Traced before nj_es_swap_done puts liblxa's words back, so a swapped write logs the burst
+     * the kernel actually copied (our queued chunk), not LG's silent E-AC-3. */
     if (nj_es_trace_fd >= 0)
         trace(fd, req, ((req >> 30) & 1) && ((req >> 16) & 0x3fff) >= 40 ? w : 0, ret);
+    if (es)
+        nj_es_swap_done(w, ret);
     return ret;
 }
