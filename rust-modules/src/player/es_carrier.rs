@@ -293,7 +293,8 @@ pub(crate) fn decoder_assigned(port: u32) {
 
 /// Start or stop swapping LG's ES writes; both clear the queue and the counters. With HBR
 /// requested, takes the earc_route lease BEFORE the Load (LG configures eARC when it connects);
-/// if the lease cannot be taken, stays on the 192 kHz stereo carrier. Returns whether HBR is on.
+/// if the lease cannot be taken, stays on the 192 kHz stereo carrier, except on webOS 5, where the
+/// carrier then stays off ([`armed`]; callers read [`on`]). Returns whether HBR is on.
 ///
 /// Every route change passes here first: `engine::teardown` calls `set_on(false)` for a stop,
 /// seek reload, audio-track switch, suspend or error release, and `start_bufferfeed` decides again
@@ -305,16 +306,26 @@ pub(crate) fn set_on(on: bool) -> bool {
         LAST_FAILED.store(false, Ordering::Relaxed);
         c.store(0, Ordering::Relaxed);
     }
+    let major = nj_platform::tv::device::info().major;
     let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
-    let guess = lease_guess(nj_platform::tv::device::info().major, LAST_DECODER.load(Ordering::Relaxed));
+    let guess = lease_guess(major, LAST_DECODER.load(Ordering::Relaxed));
     let (wide, _released) = switch_lease(&mut *lease, on && hbr_available(), guess, open_lease);
     LEASED_INDEX.store(guess, Ordering::Release);
     drop(lease);
+    let on = armed(major, on, wide);
     WIDE.store(wide, Ordering::Release);
     TRUEHD.store(false, Ordering::Release);
     ON.store(on, Ordering::Release);
     nj_es_armed.store(i32::from(on), Ordering::Release);
     wide
+}
+
+/// Does the carrier arm after [`set_on`] asked for `on` and the lease came out `wide`? webOS 5
+/// never runs the 192 kHz stereo carrier ([`LEASE_ONLY_MAJOR`]), so there a lease that could not
+/// be taken (the node vanished or refused the write) leaves the carrier off and the caller uses
+/// LG's own route; elsewhere the stereo carrier is the measured fallback.
+fn armed(major: u32, on: bool, wide: bool) -> bool {
+    on && (wide || major != LEASE_ONLY_MAJOR)
 }
 
 /// This playback's carrier carries TrueHD (only ever with HBR on).
@@ -1002,6 +1013,19 @@ mod tests {
             b"",
         ] {
             assert_eq!(super::adec_port(other), None, "{}", String::from_utf8_lossy(other));
+        }
+    }
+
+    /// webOS 5 arms only with HBR: a lease node that passed `available()` but then could not be
+    /// opened or written leaves the carrier off instead of the 192 kHz stereo carrier.
+    #[test]
+    fn a_webos5_lease_that_fails_to_open_does_not_arm_the_stereo_carrier() {
+        assert!(!super::armed(5, true, false), "webOS 5, lease failed: no stereo carrier");
+        assert!(super::armed(5, true, true), "webOS 5 with the lease: HBR");
+        assert!(super::armed(6, true, false), "webOS 6: the measured stereo carrier stays the fallback");
+        assert!(super::armed(6, true, true));
+        for (major, wide) in [(5, false), (5, true), (6, false), (6, true)] {
+            assert!(!super::armed(major, false, wide), "off stays off");
         }
     }
 
