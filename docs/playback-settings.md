@@ -133,7 +133,8 @@ settings call), then looks once more 3 s later and logs whether LG started the o
 script runs when a lease LG used ends and no new one follows within 1.5 s: at once when the app is
 in the background or the next Load is not HBR (an audio-track switch from TrueHD to AC-3, another
 title), but after a stop in the foreground (Back) only once the app leaves the foreground (Home,
-another app, quit), and a new lease (a replay) cancels it. A playback start waits for a toggle in flight before it reads the sound
+another app, quit), and a new lease (a replay) cancels it. On quit the app hands a parked or
+pending toggle to a detached root shell that runs it 2 s later, when no lease is held. A playback start waits for a toggle in flight before it reads the sound
 output, and holds a pending one back until it has decided on its lease. It does nothing unless the
 output is `external_arc`, at most once per 20 s for each of those reasons, and never when
 `/media/developer/earc_route.noreconnect` exists. If LG had already connected for the guessed
