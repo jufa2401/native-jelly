@@ -26,7 +26,7 @@ void nj_es_swap_done(unsigned *w, int ret);
 
 extern volatile int nj_es_trace_fd;
 
-#define TRACE_SLOTS 64
+#define TRACE_SLOTS 512
 #define TRACE_FIRST 48
 #define TRACE_EVERY 500
 static struct {
@@ -37,6 +37,7 @@ static struct {
 } trace_slot[TRACE_SLOTS];
 static volatile int trace_lock;
 static unsigned trace_overflow;
+static unsigned trace_r_overflow;
 
 static void trace_line(const char *s, int n) {
     int fd = nj_es_trace_fd;
@@ -45,7 +46,7 @@ static void trace_line(const char *s, int n) {
 }
 
 static void trace(int fd, unsigned long req, const unsigned *w, int ret) {
-    char line[320];
+    char line[400];
     unsigned count = 0;
     int first = 0;
     while (__sync_lock_test_and_set(&trace_lock, 1))
@@ -56,6 +57,8 @@ static void trace(int fd, unsigned long req, const unsigned *w, int ret) {
             break;
     if (i == TRACE_SLOTS) {
         trace_overflow++;
+        if (((req >> 8) & 0xff) == 'R')
+            count = ++trace_r_overflow;
     } else {
         if (!trace_slot[i].count) {
             trace_slot[i].req = req;
@@ -82,10 +85,17 @@ static void trace(int fd, unsigned long req, const unsigned *w, int ret) {
         trace_line(line, snprintf(line, sizeof line, "ioctl R fd=%d req=0x%08lx n=%u ret=%d armed=%d\n", fd, req, count,
                                   ret, nj_es_armed));
     } else {
+        /* The burst header LG wrote (IEC 61937 Pa Pb Pc Pd + the first payload bytes), read from
+         * this process's own buffer, as the kernel just did. */
+        const unsigned char *b = (const unsigned char *)(unsigned long)w[0];
+        char head[3 * 16 + 1] = "-";
+        if (b && w[2] >= 16)
+            for (int k = 0; k < 16; k++)
+                snprintf(head + 3 * k, 4, "%02x ", b[k]);
         trace_line(line, snprintf(line, sizeof line,
-                                  "ioctl R fd=%d req=0x%08lx n=%u ret=%d armed=%d w=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                  "ioctl R fd=%d req=0x%08lx n=%u ret=%d armed=%d w=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x head=%s\n",
                                   fd, req, count, ret, nj_es_armed, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
-                                  w[8], w[9]));
+                                  w[8], w[9], head));
     }
 }
 
@@ -97,9 +107,10 @@ void nj_es_trace_dump(void) {
     for (int i = 0; i < TRACE_SLOTS && trace_slot[i].count; i++)
         trace_line(line, snprintf(line, sizeof line, "ioctl total fd=%d req=0x%08lx count=%u errors=%u\n",
                                   trace_slot[i].fd, trace_slot[i].req, trace_slot[i].count, trace_slot[i].errors));
-    trace_line(line, snprintf(line, sizeof line, "ioctl total overflow=%u\n", trace_overflow));
+    trace_line(line, snprintf(line, sizeof line, "ioctl total overflow=%u r_overflow=%u\n", trace_overflow, trace_r_overflow));
     memset(trace_slot, 0, sizeof trace_slot);
     trace_overflow = 0;
+    trace_r_overflow = 0;
     __sync_lock_release(&trace_lock);
 }
 
