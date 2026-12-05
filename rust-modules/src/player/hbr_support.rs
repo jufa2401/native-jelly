@@ -50,7 +50,10 @@ pub(crate) enum HbrError {
 
 /// May this TV show the HBR row at all? The module is built for webOS 6 (kernel 4.4) only.
 pub(crate) fn offered() -> bool {
-    super::es_carrier::carrier_firmware()
+    // webOS 5 (LG CX 04.64.00): earc_route-4.4-cx.ko from jufa2401/dts_restore_plus@cx-webos5
+    // (sha256 87a045bf...). Until a pinned download exists for it, the CX row is shown only when
+    // the module was installed by hand (lease node present); FILES stays the C1's.
+    super::es_carrier::carrier_firmware() || (nj_platform::tv::device::info().major == 5 && super::es_carrier::hbr_available())
 }
 
 /// Download, verify and install. Blocking (a download and a root command): a worker thread's job.

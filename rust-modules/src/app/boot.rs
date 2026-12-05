@@ -946,7 +946,10 @@ pub(crate) unsafe fn construct(
         if !controlled && crate::dev::dts_passthrough_override() { crate::route::DtsPassthrough::On }
         else { session.dts_passthrough() },
     );
-    crate::route::restore_truehd_passthrough(session.truehd_passthrough());
+    crate::route::restore_truehd_passthrough(
+        if !controlled && crate::dev::truehd_passthrough_override() { crate::route::DtsPassthrough::On }
+        else { session.truehd_passthrough() },
+    );
     crate::route::restore_episode_navigation(session.episode_navigation());
     // The subtitle tone rides the same file and the same moment: a preference, restored once.
     crate::player::restore_subtitle_tone(session.subtitle_tone());

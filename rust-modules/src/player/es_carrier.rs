@@ -94,7 +94,9 @@ pub(crate) fn carrier_firmware() -> bool {
 fn firmware_measured(major: u32) -> bool {
     // cx-webos5-probe: a developer build (devtriggers) also arms on webOS 5 (LG CX, 2020), which
     // still has liblxa + libkadaptor and /dev/lg/aren0 in process, to measure its ES write.
-    major == MEASURED_MAJOR || (cfg!(feature = "devtriggers") && major == 5)
+    // webOS 5 (LG CX, 04.64.00): Stage 1 measured the identical ES write; the carrier arms there
+    // only with the CX earc_route build loaded (its lease node in this sandbox), i.e. for HBR.
+    major == MEASURED_MAJOR || (major == 5 && (cfg!(feature = "devtriggers") || lease_node_matches().is_ok()))
 }
 
 /// The trace file's fd for `src/es_swap.c`'s ioctl trace, or -1 (off).

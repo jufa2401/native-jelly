@@ -406,6 +406,13 @@ pub(crate) fn dts_passthrough_override() -> bool {
     nj_base::devtrig::flag("dtspass")
 }
 
+/// cx-webos5-probe: `nativejelly-truehdpass` turns "TrueHD to receiver" on for this boot only, in
+/// memory like `dtspass`, so a headless HBR run never writes the owner's saved setting. Always
+/// `false` in a release build (`devtrig::flag`).
+pub(crate) fn truehd_passthrough_override() -> bool {
+    nj_base::devtrig::flag("truehdpass")
+}
+
 /// The inverse of [`parse_playback_quality`], and it lives here so the two cannot drift.
 ///
 /// The log line a test greps must carry the SAME string the trigger accepts. `Quality::label()`

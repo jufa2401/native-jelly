@@ -47,9 +47,10 @@ nodes() {
 case "$1" in
 install)
     [ "$(id -u)" = 0 ] || { echo "hbr: REFUSED: not root (needs a rooted TV with Homebrew Channel)"; exit 1; }
-    [ -f "$2/hbr/earc_route-4.4.ko" ] || { echo "hbr: REFUSED: no module in $2/hbr"; exit 1; }
+    ls "$2"/hbr/earc_route-4.4*.ko >/dev/null 2>&1 || { echo "hbr: REFUSED: no module in $2/hbr"; exit 1; }
     mkdir -p "$D" "$R/var/lib/webosbrew/init.d" || exit 1
-    cp "$2/hbr/earc_route-4.4.ko" "$2/hbr/earc-route-load.sh" "$2/hbr/nativejelly-hbr.sh" "$D/" || exit 1
+    # earc_route-4.4.ko (C1, webOS 6) and/or earc_route-4.4-cx.ko (CX, webOS 5): the loader picks by ABI + earc_release=.
+    cp "$2"/hbr/earc_route-4.4*.ko "$2/hbr/earc-route-load.sh" "$2/hbr/nativejelly-hbr.sh" "$D/" || exit 1
     if [ -n "$3" ]; then
         if [ "$(sha256sum "$D/earc_route-4.4.ko" | cut -d' ' -f1)" != "$3" ] ||
            [ "$(sha256sum "$D/earc-route-load.sh" | cut -d' ' -f1)" != "$4" ]; then
