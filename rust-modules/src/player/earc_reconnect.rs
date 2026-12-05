@@ -62,11 +62,11 @@ const START_HOLD: Duration = Duration::from_secs(10);
 /// After a reconnect toggle: LG's connect and `start earc` follow the return to eARC within ~0.1 s,
 /// and an output that stays starved logs its next underflow within 2 s.
 const VERIFY: Duration = Duration::from_secs(3);
-/// The script's lock directory. The app's sandbox shares root's `/tmp` (the event log
-/// `/tmp/nativejelly-events.log` is read there), so a toggle run from a root shell counts too.
-const LOCK: &str = "/tmp/earc-reconnect.lock";
-/// The root script: toggles Sound Out and restores `external_arc`.
-const SCRIPT: &str = include_str!("earc-reconnect.sh");
+/// The root script: toggles Sound Out and restores `external_arc`. Its lock and state live in a
+/// root-only directory the app cannot read, so the app judges only its own toggle
+/// ([`Toggle::running`]); the script bounds itself to well under `root_exec`'s 60 s, so that flag
+/// covers the whole run.
+const SCRIPT: &str = include_str!("../../../companion/hbr/earc-reconnect.sh");
 /// The kernel-log lines the verdict reads, with the uptime they are measured against.
 const PROBE: &str = "cut -d' ' -f1 /proc/uptime; dmesg | grep -E 'start earc|earc: underflow|_earc_connect_output' | tail -n 120";
 
@@ -163,11 +163,12 @@ impl Drop for PlayStart {
     }
 }
 
-/// Before a playback start reads Sound Out: wait, at most [`TOGGLE_WAIT`], for a Sound Out toggle
-/// in flight (this app's, or any holder of the script's lock) to finish, since mid-toggle the output
-/// reads `tv_speaker`. Answers whether one is still running when the wait ends.
+/// Before a playback start reads Sound Out: wait, at most [`TOGGLE_WAIT`], for this app's Sound Out
+/// toggle in flight to finish, since mid-toggle the output reads `tv_speaker`. Answers whether it
+/// is still running when the wait ends. Nothing outside this process counts: a lock left behind by
+/// a killed script must never make the owner's real `tv_speaker` read as `external_arc`.
 pub(crate) fn wait_for_toggle() -> bool {
-    let busy = || toggle().running || std::path::Path::new(LOCK).exists();
+    let busy = || toggle().running;
     if !busy() {
         return false;
     }
@@ -182,10 +183,10 @@ pub(crate) fn wait_for_toggle() -> bool {
     true
 }
 
-/// A reading of `tv_speaker` while a toggle is still running is the toggle's own transient state,
-/// not the owner's choice: the script only toggles from `external_arc` and puts it back.
-pub(crate) fn transient_speaker(output: &str, toggle_running: bool) -> bool {
-    toggle_running && output == "tv_speaker"
+/// A reading of `tv_speaker` while this app's toggle is still running is the toggle's own transient
+/// state, not the owner's choice: the script only toggles from `external_arc` and puts it back.
+pub(crate) fn transient_speaker(output: &str, own_toggle_running: bool) -> bool {
+    own_toggle_running && output == "tv_speaker"
 }
 
 fn current(generation: u32) -> bool {
@@ -610,12 +611,180 @@ mod tests {
         for guard in [
             "/media/developer/earc_route.noreconnect",
             "[ \"$cur\" = external_arc ]",
-            "/tmp/earc-reconnect.lock",
-            "-ge 20",
-            "/tmp/earc-reconnect.last-$why",
-            "until to external_arc",
+            "/var/run/earc-reconnect",
+            "mkdir -m 700",
+            "[ -L \"$1\" ] && return 1",
+            "-lt 20",
+            "kill -0 \"$pid\"",
+            "case $n in '' | *[!0-9]*) n= ;; esac",
         ] {
             assert!(s.contains(guard), "earc-reconnect.sh lost {guard:?}");
+        }
+        assert!(!s.contains("/tmp/"), "no root state in world-writable /tmp");
+    }
+
+    #[test]
+    fn a_stale_lock_file_never_turns_the_owners_tv_speaker_into_external_arc() {
+        let _g = TOGGLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Whatever the filesystem holds, only this app's running toggle counts.
+        assert!(!super::toggle().running);
+        assert!(!super::wait_for_toggle(), "no own toggle: no wait, whatever lock exists elsewhere");
+        assert!(!super::transient_speaker("tv_speaker", super::wait_for_toggle()));
+    }
+
+    /// The root script on the host, under every POSIX shell available (`sh`, `dash`), with a stub
+    /// `luna-send` holding the output in a file and the state paths moved into a temp directory.
+    #[cfg(unix)]
+    mod script {
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        pub(super) struct Bench {
+            pub dir: PathBuf,
+        }
+
+        const STUB: &str = r#"#!/bin/sh
+# luna-send -n 1 -w MS URI PAYLOAD
+uri=$5 payload=$6
+case $uri in
+*getSoundOutput) printf '{"returnValue":true,"soundOutput":"%s"}\n' "$(cat "$STUB_DIR/output")" ;;
+*changeSoundOutput | *setSystemSettings)
+    o=$(echo "$payload" | sed 's/.*[Oo]utput"[^"]*"\([a-z_]*\)".*/\1/')
+    [ -e "$STUB_DIR/refuse-$o" ] || echo "$o" >"$STUB_DIR/output"
+    echo "$o" >>"$STUB_DIR/calls"
+    [ -e "$STUB_DIR/kill-on-$o" ] && { rm -f "$STUB_DIR/kill-on-$o"; kill -TERM "$PPID"; }
+    ;;
+esac
+exit 0
+"#;
+
+        impl Bench {
+            pub fn new(name: &str) -> Self {
+                let dir = std::env::temp_dir().join(format!("nj-earc-script-{name}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(dir.join("bin")).unwrap();
+                let stub = dir.join("bin/luna-send");
+                std::fs::write(&stub, STUB).unwrap();
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let bench = Bench { dir };
+                bench.set_output("external_arc");
+                bench
+            }
+            pub fn state(&self) -> PathBuf {
+                self.dir.join("state")
+            }
+            pub fn set_output(&self, o: &str) {
+                std::fs::write(self.dir.join("output"), o).unwrap();
+            }
+            pub fn output(&self) -> String {
+                std::fs::read_to_string(self.dir.join("output")).unwrap().trim().to_string()
+            }
+            pub fn touch(&self, name: &str) {
+                std::fs::write(self.dir.join(name), b"").unwrap();
+            }
+            pub fn script(&self) -> String {
+                super::super::SCRIPT
+                    .replace("/var/run/earc-reconnect", &self.state().display().to_string())
+                    .replace("/media/developer/.earc-reconnect", &self.dir.join("state2").display().to_string())
+                    .replace("/media/developer/earc_route.noreconnect", &self.dir.join("off").display().to_string())
+                    .replace("cut -d' ' -f1 /proc/uptime", "date +%s")
+            }
+            /// Runs the script under `shell` with `NJ_REASON=reason`; its stdout.
+            pub fn run(&self, shell: &Path, reason: &str) -> String {
+                let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+                let out = Command::new(shell)
+                    .arg("-c")
+                    .arg(self.script())
+                    .env("PATH", path)
+                    .env("STUB_DIR", &self.dir)
+                    .env("NJ_REASON", reason)
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            }
+        }
+
+        impl Drop for Bench {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        /// The POSIX shells to run the script under.
+        pub(super) fn shells() -> Vec<PathBuf> {
+            ["/bin/sh", "/bin/dash", "/usr/bin/dash"].iter().map(PathBuf::from).filter(|p| p.exists()).collect()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_script_toggles_and_restores_external_arc() {
+        for shell in script::shells() {
+            let b = script::Bench::new("toggle");
+            let out = b.run(&shell, "first-play");
+            assert!(out.contains("reconnect: done: tv_speaker -> external_arc"), "{shell:?}: {out}");
+            assert_eq!(b.output(), "external_arc");
+            assert!(!b.state().join("moved").exists() && !b.state().join("lock").exists());
+            // The same reason again within 20 s: rate-limited.
+            assert!(b.run(&shell, "first-play").contains("skip: the last first-play reconnect"), "{shell:?}");
+            // Not external_arc: the owner's choice is left alone.
+            b.set_output("tv_speaker");
+            assert!(b.run(&shell, "leave-hbr").contains("skip: sound output is 'tv_speaker'"), "{shell:?}");
+            assert_eq!(b.output(), "tv_speaker");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_script_keeps_its_state_private_and_reads_only_numbers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for shell in script::shells() {
+            let b = script::Bench::new("private");
+            std::fs::create_dir(b.state()).unwrap();
+            std::fs::set_permissions(b.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            // A planted stamp that would run a command under bash arithmetic.
+            let pwned = b.dir.join("pwned");
+            std::fs::write(b.state().join("last-first-play"), format!("a[$(touch {})]", pwned.display())).unwrap();
+            let out = b.run(&shell, "first-play");
+            assert!(out.contains("done"), "{shell:?}: a non-number stamp counts as none: {out}");
+            assert!(!pwned.exists(), "{shell:?}: file content never reaches arithmetic");
+            let mode = std::fs::metadata(b.state()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            // A world-writable or symlinked state directory is refused, and nothing toggles.
+            let b = script::Bench::new("symlink");
+            std::os::unix::fs::symlink(&b.dir, b.state()).unwrap();
+            std::fs::create_dir(b.dir.join("state2")).unwrap();
+            std::fs::set_permissions(b.dir.join("state2"), std::fs::Permissions::from_mode(0o777)).unwrap();
+            let out = b.run(&shell, "first-play");
+            assert!(out.contains("skip: no private state directory"), "{shell:?}: {out}");
+            assert!(!std::fs::read_to_string(b.dir.join("calls")).is_ok_and(|c| !c.is_empty()), "{shell:?}: no toggle");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_from_a_killed_run_is_taken_over_and_a_live_one_is_respected() {
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for shell in script::shells() {
+            let b = script::Bench::new("lock");
+            std::fs::create_dir_all(b.state().join("lock")).unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(b.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            // A live owner (this test process), taken just now: respected.
+            std::fs::write(b.state().join("lock/owner"), format!("{} {}", std::process::id(), now())).unwrap();
+            assert!(b.run(&shell, "first-play").contains("skip: another reconnect is running"), "{shell:?}");
+            // The same owner, but taken more than 60 s ago: stale.
+            std::fs::write(b.state().join("lock/owner"), format!("{} {}", std::process::id(), now() - 120)).unwrap();
+            assert!(b.run(&shell, "first-play").contains("done"), "{shell:?}: an old lock is taken over");
+            // A dead owner (SIGKILL leaves the lock behind), or garbage: stale at once.
+            std::fs::create_dir_all(b.state().join("lock")).unwrap();
+            std::fs::write(b.state().join("lock/owner"), format!("999999 {}", now())).unwrap();
+            assert!(b.run(&shell, "leave-hbr").contains("done"), "{shell:?}: a dead owner's lock is taken over");
+            std::fs::create_dir_all(b.state().join("lock")).unwrap();
+            std::fs::write(b.state().join("lock/owner"), "$(reboot)").unwrap();
+            assert!(b.run(&shell, "lease-moved").contains("done"), "{shell:?}: garbage owner");
+            assert!(!b.state().join("lock").exists());
         }
     }
 }
