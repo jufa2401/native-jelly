@@ -45,7 +45,7 @@ pub static nj_es_armed: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomic
 /// Bursts and writes are HBR-sized (x [`HBR`]).
 static WIDE: AtomicBool = AtomicBool::new(false);
 /// `/dev/earc_route`, open while HBR is on: writing "2" leases eARC to renderer index 1 (LG's main
-/// decoder for this app); closing the file releases it.
+/// decoder for this app); writing "0" or closing the file releases it.
 static LEASE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 /// One queued chunk: `(offset, bytes)` segments, every other byte of the chunk is zero. Stored
 /// without the zero padding (a DTS-HD MA chunk carries about 7.7 KB, a TrueHD one at 5 Mb/s about
@@ -155,32 +155,67 @@ fn lease_node_matches() -> std::io::Result<()> {
     }
 }
 
+/// Open the lease node for writing, after checking it is the earc_route device.
+fn open_lease() -> std::io::Result<std::fs::File> {
+    lease_node_matches().and_then(|()| std::fs::OpenOptions::new().write(true).open("/dev/earc_route"))
+}
+
+/// Give the lease back: write "0", then close the file. earc_route drops the lease on that write
+/// even while another reference to the open file survives (a descriptor inherited by a child, a
+/// close that has not run yet), which a close alone does not. `true` when one was held.
+fn release(lease: &mut Option<impl std::io::Write>) -> bool {
+    let Some(mut f) = lease.take() else { return false };
+    let _ = f.write_all(b"0");
+    true
+}
+
+/// Release whatever lease `slot` holds, then take a new one ("2": renderer index 1) when `want`.
+/// Answers `(taken, released)`.
+fn switch_lease<F: std::io::Write>(
+    slot: &mut Option<F>,
+    want: bool,
+    open: impl FnOnce() -> std::io::Result<F>,
+) -> (bool, bool) {
+    let released = release(slot);
+    if released {
+        crate::player::log("es_carrier: HBR off (earc_route lease released)");
+    }
+    if !want {
+        return (false, released);
+    }
+    match open().and_then(|mut f| {
+        f.write_all(b"2")?;
+        Ok(f)
+    }) {
+        Ok(f) => {
+            *slot = Some(f);
+            crate::player::log("es_carrier: HBR on (earc_route lease for index 1)");
+            (true, released)
+        }
+        Err(e) => {
+            crate::player::log(&format!("es_carrier: HBR lease failed ({e}); 192 kHz stereo carrier"));
+            (false, released)
+        }
+    }
+}
+
 /// Start or stop swapping LG's ES writes; both clear the queue and the counters. With HBR
 /// requested, takes the earc_route lease BEFORE the Load (LG configures eARC when it connects);
 /// if the lease cannot be taken, stays on the 192 kHz stereo carrier. Returns whether HBR is on.
+///
+/// Every route change passes here first: `engine::teardown` calls `set_on(false)` for a stop,
+/// seek reload, audio-track switch, suspend or error release, and `start_bufferfeed` decides again
+/// for the new Load. So a lease never outlives the HBR track, and a track that is not routed via
+/// HBR never gets one.
 pub(crate) fn set_on(on: bool) -> bool {
-    use std::io::Write as _;
     clear();
     for c in [&SWAPPED, &MISSED, &OTHER, &CORE_ONLY, &DROPPED, &RETRIED] {
         LAST_FAILED.store(false, Ordering::Relaxed);
         c.store(0, Ordering::Relaxed);
     }
     let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
-    *lease = None;
-    let mut wide = false;
-    if on && hbr_available() {
-        match lease_node_matches().and_then(|()| std::fs::OpenOptions::new().write(true).open("/dev/earc_route")).and_then(|mut f| {
-            f.write_all(b"2")?;
-            Ok(f)
-        }) {
-            Ok(f) => {
-                *lease = Some(f);
-                wide = true;
-                crate::player::log("es_carrier: HBR on (earc_route lease for index 1)");
-            }
-            Err(e) => crate::player::log(&format!("es_carrier: HBR lease failed ({e}); 192 kHz stereo carrier")),
-        }
-    }
+    let (wide, _released) = switch_lease(&mut *lease, on && hbr_available(), open_lease);
+    drop(lease);
     WIDE.store(wide, Ordering::Release);
     TRUEHD.store(false, Ordering::Release);
     ON.store(on, Ordering::Release);
@@ -727,6 +762,85 @@ mod tests {
         super::SWAPPED.store(1, std::sync::atomic::Ordering::Relaxed);
         assert!(!super::silent_route(500));
         super::set_on(false);
+    }
+
+    /// Everything written to a stand-in lease node: "2" = leased, "0" = released.
+    struct Node(std::path::PathBuf);
+    impl Node {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("nj-earc-lease-{name}-{}", std::process::id()));
+            std::fs::write(&path, b"").unwrap();
+            Node(path)
+        }
+        fn open(&self) -> std::io::Result<std::fs::File> {
+            std::fs::OpenOptions::new().append(true).open(&self.0)
+        }
+        fn written(&self) -> String {
+            std::fs::read_to_string(&self.0).unwrap()
+        }
+    }
+    impl Drop for Node {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_switch_from_truehd_to_a_track_not_on_hbr_releases_the_lease() {
+        let node = Node::new("switch");
+        let mut slot = None;
+        // TrueHD starts: the lease is taken before the Load.
+        assert_eq!(super::switch_lease(&mut slot, true, || node.open()), (true, false), "HBR on");
+        // The user picks the AC-3 track: engine::teardown, then a Load that is not routed via HBR.
+        assert_eq!(super::switch_lease(&mut slot, false, || node.open()), (false, true));
+        assert_eq!(super::switch_lease(&mut slot, false, || node.open()), (false, false), "the AC-3 Load takes no lease");
+        assert!(slot.is_none());
+        // Back to TrueHD: leased again.
+        assert_eq!(super::switch_lease(&mut slot, true, || node.open()), (true, false));
+        assert!(slot.is_some());
+        drop(slot);
+        assert_eq!(node.written(), "202", "released with an explicit 0, not only a close");
+    }
+
+    #[test]
+    fn a_seek_reload_on_truehd_releases_and_retakes_before_the_new_load() {
+        let node = Node::new("seek");
+        let mut slot = None;
+        assert_eq!(super::switch_lease(&mut slot, true, || node.open()), (true, false));
+        // reload_at: teardown releases, start_bufferfeed takes it again; one step each.
+        assert_eq!(super::switch_lease(&mut slot, false, || node.open()), (false, true));
+        assert_eq!(super::switch_lease(&mut slot, true, || node.open()), (true, false));
+        assert_eq!(node.written(), "202");
+    }
+
+    #[test]
+    fn a_lease_that_cannot_be_taken_leaves_no_lease() {
+        let mut slot: Option<std::fs::File> = None;
+        let r = super::switch_lease(&mut slot, true, || Err(std::io::Error::other("not the earc_route device")));
+        assert_eq!(r, (false, false));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn leaving_the_carrier_turns_the_truehd_route_off() {
+        let _g = globals();
+        super::set_on(true);
+        super::set_truehd();
+        assert!(super::truehd_on());
+        super::set_on(false); // engine::teardown before the next Load
+        let held = super::LEASE.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        assert!(!super::truehd_on() && !super::on() && !held);
+        assert_eq!(super::nj_es_armed.load(std::sync::atomic::Ordering::Relaxed), 0, "the ioctl hook forwards untouched");
+    }
+
+    #[test]
+    fn a_release_writes_zero_before_closing() {
+        let mut out = Vec::new();
+        let mut held = Some(&mut out);
+        assert!(super::release(&mut held));
+        assert!(held.is_none());
+        assert!(!super::release(&mut held), "nothing held, nothing released");
+        assert_eq!(out, b"0");
     }
 
     #[test]
