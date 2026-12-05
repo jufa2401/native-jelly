@@ -140,11 +140,7 @@ another app, quit), and a new lease (a replay) cancels it. On quit the app hands
 pending toggle to a detached root shell that runs it 2 s later, when no lease is held. A playback start waits for a toggle in flight before it reads the sound
 output, and holds a pending one back until it has decided on its lease. It does nothing unless the
 output is `external_arc`, at most once per 20 s for each of those reasons, and never when
-`/media/developer/earc_route.noreconnect` exists. A module build with `dedupe_reset` (it makes LG run
-the full connect for a new lease itself) replaces the first-play and lease-moved toggles: when the
-app can read `/sys/module/earc_route/parameters/` and `dedupe_resets` rose since the lease was taken,
-a starved first look is logged and not toggled, and the toggle runs only if the second look 5 s
-later still finds the output starved; otherwise the check toggles as before. If LG had already connected for the guessed
+`/media/developer/earc_route.noreconnect` exists. If LG had already connected for the guessed
 decoder when the lease moved to the decoder LG named, the check runs 1.5 s after the move.
 
 ## Jellyfin user preferences
