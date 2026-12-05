@@ -1,7 +1,7 @@
 //! LG CX (webOS 5) with the `earc_route` HBR module: make LG reconnect its eARC output around a
 //! lease, which LG itself does not do.
 //!
-//! Measured on an OLED65CX6LA (04.64.00) with an LG SN10YG on eARC (`~/workspace/earc-cx-port`):
+//! Measured on an OLED65CX6LA (04.64.00) with an LG SN10YG on eARC (kernel log lines in the tests):
 //! - **First HBR play after the module came up is silent.** LG skips the leased connect when its
 //!   eARC output already sits on an ES renderer with the same encoded type (6, which LG also uses
 //!   for this bar's DD+), so `irqout_init: start earc` never runs and the eARC IRQ output underflows
@@ -244,6 +244,9 @@ pub(crate) fn leave_action(foreground: bool, unleased_start_followed: bool) -> L
 /// is still running when the wait ends. Nothing outside this process counts: a lock left behind by
 /// a killed script must never make the owner's real `tv_speaker` read as `external_arc`.
 pub(crate) fn wait_for_toggle() -> bool {
+    if !applies() && !cfg!(test) {
+        return false; // other firmware never toggles
+    }
     let busy = || toggle().running;
     if !busy() {
         return false;
@@ -375,7 +378,8 @@ fn leave_toggle(generation: u32) {
 /// the background, or left the foreground while parking and this call took the toggle back: the
 /// caller toggles now. Whoever takes [`PENDING_LEAVE`] (this or [`app_backgrounded`]) toggles.
 fn parks(generation: u32) -> bool {
-    park(&FOREGROUND, &PENDING_LEAVE, generation)
+    // A stale job (a newer lease, or a newer release) must not overwrite a valid parked generation.
+    current(generation) && park(&FOREGROUND, &PENDING_LEAVE, generation)
 }
 
 fn park(foreground: &AtomicBool, pending: &AtomicU32, generation: u32) -> bool {
@@ -602,7 +606,7 @@ pub(crate) fn judge(lines: &[&str], t0: f64, reload: bool) -> Verdict {
 mod tests {
     use super::{judge, parse_probe, plan, Job, Verdict};
 
-    // Lines from the CX's dmesg (earc-cx-port/daily/DIAG-first-play.md, tv-run/live-dmesg.log).
+    // Lines from the CX's kernel log (OLED65CX6LA, 04.64.00, Mokto's earc_route CX build).
     const SILENT_FIRST: &[&str] = &[
         "[   62.931000] audio        INF (01780:01780) AUDIO_SetIecOutEncodedType 1757: output(3) EncodedType(6) .",
         "[   62.932000] audio        INF (03150:03808) MIXED_IP_AUDIO_SetEarcChannel 2512: eARC channel : (ch)8, acmod :2",
@@ -685,7 +689,7 @@ mod tests {
         assert_eq!(plan(false, false), None, "no lease before or after: nothing to do");
     }
 
-    /// Tonight's silent plays (2026-12-05 21:08 and 21:15, ADEC 0 with the lease on index 1): LG's
+    /// The silent plays of 2026-12-05 21:08 and 21:15 (ADEC 0 with the lease on index 1): LG's
     /// leased connect forced bypass but kept mixing, and the 21:15 one never logged an underflow.
     const LEASE_ON_THE_OTHER_DECODER: &[&str] = &[
         "[  171.849127] aud_master   ERR (01780:01780) _AUDIO_ConnectOutput_CheckParams  395: index(1) is not main index(0) nor defualt PCM index(15)",
@@ -743,7 +747,7 @@ mod tests {
         assert!(!super::transient_speaker("external_arc", true));
     }
 
-    /// 2026-12-05, 0.12.92, one boot (tv-run-092.log). Back at 373.06 ended the first play's lease;
+    /// 2026-12-05, 0.12.92, one boot (kernel log of that session). Back at 373.06 ended the first play's lease;
     /// the app's leave-HBR toggle turned eARC off and on and LG started its output on the unleased
     /// route (`start earc` 378.48, `MAT(6) arc_bypass 0` 378.65). The replay's lease (Load 391.88,
     /// decoder 0, lease index 0, mixing cleared) connected with bypass but found the output running:
