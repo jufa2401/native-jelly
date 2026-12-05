@@ -26,8 +26,10 @@
 //! - the lease moved to the decoder LG actually gave the player ([`lease_moved`]): the same check
 //!   after [`MOVED_SETTLE`], since LG's connect may already have run for the guessed decoder.
 //! - a lease LG used, released and not taken again within [`LEAVE_GRACE`] (a seek reload re-takes
-//!   it at once): run the toggle, so LG reconnects for the unleased route, but only once the app has
-//!   left the foreground ([`app_backgrounded`]). A stop in the foreground (Back) parks it: the
+//!   it at once): run the toggle, so LG reconnects for the unleased route, at once when the app is
+//!   in the background or the next Load decides without a lease (a track switch to AC-3:
+//!   [`leave_action`]), otherwise only once the app has left the foreground
+//!   ([`app_backgrounded`]). A stop in the foreground (Back) parks it: the
 //!   toggle starts LG's eARC output on the unleased route (`irqout_init: start earc`, then
 //!   `encoderOutput MAT(6) arc_bypass 0`), and a replay's leased connect then finds it running
 //!   (`ARC START Error - ARC is already Running`), never starts it for the lease and underflows
@@ -81,6 +83,13 @@ static LEASE_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static FOREGROUND: AtomicBool = AtomicBool::new(true);
 /// The generation of a leave toggle parked until the app leaves the foreground; 0 = none.
 static PENDING_LEAVE: AtomicU32 = AtomicU32::new(0);
+/// The lease generation at which the last playback start decided on a route without a lease (an
+/// AC-3 track after a switch from TrueHD, another title): a leave toggle of that generation runs
+/// at once instead of being parked.
+static UNLEASED_START: AtomicU32 = AtomicU32::new(0);
+/// How long after a released lease a leave toggle in the foreground waits for the next Load to
+/// start (a track switch reloads at once; opening the stream can take a few seconds).
+const SWITCH_WAIT: Duration = Duration::from_secs(4);
 
 /// This app's toggle and the playback starts deciding on a route, under one lock so a leave-HBR
 /// toggle and a start cannot both pass their checks at once.
@@ -163,6 +172,34 @@ impl Drop for PlayStart {
     fn drop(&mut self) {
         let mut t = toggle();
         t.starting = t.starting.saturating_sub(1);
+        if !crate::player::es_carrier::lease_held() {
+            UNLEASED_START.store(GENERATION.load(Ordering::Acquire), Ordering::Release);
+        }
+    }
+}
+
+/// Did a playback start decide on an unleased route after the lease of `generation` ended?
+fn unleased_start_since(generation: u32) -> bool {
+    UNLEASED_START.load(Ordering::Acquire) == generation
+}
+
+/// What a leave toggle does once its lease is gone for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaveAction {
+    /// Toggle now: the app is in the background, or the next Load in the foreground is not HBR (an
+    /// audio-track switch to AC-3, another title). LG would keep the leased link for it.
+    Now,
+    /// Park until the app leaves the foreground: a stop (Back to the browser), where a replay of
+    /// the HBR title is likely and a toggle now would leave LG's output running unleased.
+    Park,
+}
+
+/// Pure, for the tests.
+pub(crate) fn leave_action(foreground: bool, unleased_start_followed: bool) -> LeaveAction {
+    if !foreground || unleased_start_followed {
+        LeaveAction::Now
+    } else {
+        LeaveAction::Park
     }
 }
 
@@ -260,16 +297,30 @@ pub(crate) fn after_toggle(verdict: &Verdict) -> String {
 
 fn leave(generation: u32) {
     std::thread::sleep(LEAVE_GRACE);
-    // A playback start deciding on its route holds the toggle back (see `PlayStart`).
-    let deadline = Instant::now() + START_HOLD;
-    while toggle().starting > 0 && Instant::now() < deadline {
+    // In the foreground, wait a little for the next Load (a track switch reloads at once); a
+    // playback start deciding on its route holds the toggle back (see `PlayStart`).
+    let switch_until = Instant::now() + SWITCH_WAIT;
+    let hold_until = Instant::now() + START_HOLD;
+    loop {
+        if !current(generation) {
+            return; // a new lease (replay, seek reload): its own jobs decide
+        }
+        if toggle().starting > 0 {
+            if Instant::now() >= hold_until {
+                break;
+            }
+        } else if unleased_start_since(generation) || !FOREGROUND.load(Ordering::Acquire) || Instant::now() >= switch_until {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if parks(generation) {
-        crate::player::log("earc reconnect: HBR lease released in the foreground; the Sound Out toggle waits until the app leaves the foreground");
-        return;
+    match leave_action(FOREGROUND.load(Ordering::Acquire), unleased_start_since(generation)) {
+        LeaveAction::Now => leave_toggle(generation),
+        LeaveAction::Park if parks(generation) => crate::player::log(
+            "earc reconnect: HBR lease released by a stop in the foreground; the Sound Out toggle waits until the app leaves the foreground",
+        ),
+        LeaveAction::Park => leave_toggle(generation),
     }
-    leave_toggle(generation);
 }
 
 fn leave_toggle(generation: u32) {
@@ -654,6 +705,32 @@ mod tests {
         assert_eq!(super::take_parked(&foreground, &pending), None);
         assert!(!super::park(&foreground, &pending, 8));
         assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    /// TrueHD -> AC-3 track switch in the foreground: the AC-3 Load decides without a lease after the
+    /// TrueHD lease ended, so the leave toggle runs now (LG would keep the leased 8 ch link for the
+    /// AC-3 bursts); Back to the browser with no Load after it parks the toggle.
+    #[test]
+    fn a_track_switch_to_ac3_toggles_now_and_a_stop_parks() {
+        let _g = TOGGLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        use super::{leave_action, unleased_start_since, LeaveAction};
+        super::lease_changed(true, false); // TrueHD plays on HBR
+        super::lease_changed(false, true); // engine::teardown for the switch: the lease LG used ends
+        let switch = super::GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        assert!(!unleased_start_since(switch), "nothing has started yet");
+        drop(super::PlayStart::begin()); // the AC-3 Load: start_bufferfeed decides, no lease taken
+        assert!(unleased_start_since(switch));
+        assert_eq!(leave_action(true, unleased_start_since(switch)), LeaveAction::Now, "in the foreground");
+        assert!(super::start_toggle(switch, true), "and nothing holds it back");
+        super::toggle().running = false;
+        // Back to the browser after a TrueHD play: no Load follows.
+        super::lease_changed(true, false);
+        super::lease_changed(false, true);
+        let stop = super::GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        assert!(!unleased_start_since(stop));
+        assert_eq!(leave_action(true, unleased_start_since(stop)), LeaveAction::Park);
+        // Home instead: the app is in the background, toggle now.
+        assert_eq!(leave_action(false, false), LeaveAction::Now);
     }
 
     #[test]
