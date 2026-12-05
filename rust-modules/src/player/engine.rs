@@ -1128,6 +1128,34 @@ fn build_av_payload(ps: &crate::route::PlaybackSession, video: &str, audio: &str
     with_iec_pcm_info(&with_immersive(&p, audio, crate::route::stream_immersive(ps)), audio)
 }
 
+/// Does this start want TrueHD as a bitstream? The owner's setting (`devcaps::truehd_passthrough`).
+/// The attempt's snapshot (`attempt`, `Caps::truehd_passthrough`) also folded in the Sound Out
+/// reading cached when Play was pressed (`devcaps::effective_caps` reads `sound_output::latest`,
+/// whatever the last ask published). On the LG CX the last ask before a replay can be the end of
+/// this app's own eARC reconnect toggle, answered `tv_speaker` mid change or `unknown` on a timeout,
+/// and nothing asks again before Play: the replay then went to the AC3 converter without a lease,
+/// past the toggle-aware [`receiver_ready`], which reads the output fresh and decides the receiver.
+fn truehd_wanted(attempt: bool, setting: bool) -> bool {
+    attempt || setting
+}
+
+/// The first gate that keeps a TrueHD start off HBR before the Sound Out reading, for the log
+/// ([`receiver_ready`] and `es_carrier::set_on` log their own outcome). `silenced`: the carrier was
+/// switched off for this app run after a play without any ES write (`es_carrier::silent_route`).
+fn truehd_hbr_refusal(wanted: bool, silenced: bool, carrier: bool, lease_node: bool) -> Option<&'static str> {
+    if !wanted {
+        Some("the TrueHD passthrough setting is off")
+    } else if silenced {
+        Some("the DD+ carrier is off for this app run (an earlier play made no ES write)")
+    } else if !lease_node {
+        Some("no valid earc_route lease node in the sandbox")
+    } else if !carrier {
+        Some("the DD+ carrier is not allowed on this firmware")
+    } else {
+        None
+    }
+}
+
 /// Is the sound going to a receiver for this start, so `what` (DTS or TrueHD) may go out as a
 /// bitstream? Only with the owner's setting for that format in the attempt's caps (`wanted`:
 /// `Caps::dts_passthrough` or `Caps::truehd_passthrough`), and on a fresh reading of the
@@ -1142,9 +1170,18 @@ fn receiver_ready(wanted: bool, what: &str) -> bool {
     // A Sound Out toggle of the eARC reconnect (LG CX) passes through `tv_speaker` for 2-4 s: wait
     // for it rather than read it, and never take its transient speaker for the owner's choice.
     let toggling = crate::player::earc_reconnect::wait_for_toggle();
-    let asked = nj_platform::devcaps::sound_output::seq();
-    nj_platform::devcaps::sound_output::refresh();
-    let mut output = nj_platform::devcaps::sound_output::fresh_since(asked, std::time::Duration::from_millis(1200));
+    let read = || {
+        let asked = nj_platform::devcaps::sound_output::seq();
+        nj_platform::devcaps::sound_output::refresh();
+        nj_platform::devcaps::sound_output::fresh_since(asked, std::time::Duration::from_millis(1200))
+    };
+    let mut output = read();
+    if output.label() == "unknown" {
+        // No answer within the reader's 1 s budget (LG's audio service can still be busy right
+        // after a Sound Out change). Ask once more before the bitstream is given up for this play.
+        log(&format!("start_bufferfeed: sound output not answered in time; asking once more for {what}"));
+        output = read();
+    }
     if crate::player::earc_reconnect::transient_speaker(output.label(), toggling) {
         log("start_bufferfeed: sound output reads tv_speaker mid eARC reconnect toggle; counting it as external_arc");
         output = nj_platform::devcaps::sound_output::SoundOutput::named("external_arc");
@@ -1715,12 +1752,24 @@ fn start_bufferfeed_inner(
             let caps = crate::route::attempt_caps(ps);
             // Until the lease is decided, a pending leave-HBR toggle waits (`earc_reconnect`).
             let play_start = crate::player::earc_reconnect::PlayStart::begin();
-            let truehd = converted
-                && nj_platform::devcaps::audio_codec_id(&codec).as_ref() == "truehd"
-                && caps.truehd_passthrough
-                && crate::player::es_carrier::available()
-                && crate::player::es_carrier::hbr_available()
-                && receiver_ready(caps.truehd_passthrough, "TrueHD")
+            let is_truehd = converted && nj_platform::devcaps::audio_codec_id(&codec).as_ref() == "truehd";
+            let wanted = truehd_wanted(caps.truehd_passthrough, nj_platform::devcaps::truehd_passthrough());
+            let refusal = is_truehd
+                .then(|| {
+                    truehd_hbr_refusal(
+                        wanted,
+                        crate::player::es_carrier::silenced(),
+                        crate::player::es_carrier::available(),
+                        crate::player::es_carrier::hbr_available(),
+                    )
+                })
+                .flatten();
+            if let Some(why) = refusal {
+                log(&format!("start_bufferfeed: TrueHD stays on the television's AC3 converter: {why}"));
+            }
+            let truehd = is_truehd
+                && refusal.is_none()
+                && receiver_ready(wanted, "TrueHD")
                 && crate::player::es_carrier::set_on(true);
             if truehd {
                 crate::player::es_carrier::set_truehd();
@@ -6092,6 +6141,32 @@ mod sink_envelope_tests {
         let off = nj_platform::devcaps::Caps::assumed();
         assert!(!receiver_ready(off.dts_passthrough, "DTS"), "never without the setting in the attempt's caps");
         assert!(!receiver_ready(off.truehd_passthrough, "TrueHD"), "never without the setting in the attempt's caps");
+    }
+
+    /// LG CX, 2026-12-06 00:11 (kmsg): a replay of the TrueHD title after an HBR play loaded on LG's
+    /// AC3 converter (`_earc_connect_output ... should_connect 0 codec 2 ... encoderOutput NONE(0)
+    /// arc_bypass 0`, then `MAT(6) arc_bypass 0`), lease 0. One way there: the attempt's caps carry
+    /// the Sound Out reading cached when Play was pressed, which reads `tv_speaker` during this app's
+    /// own reconnect toggle; the owner's setting decides the wish, the fresh reading the receiver.
+    #[test]
+    fn a_stale_speaker_reading_in_the_attempt_does_not_turn_truehd_off() {
+        assert!(super::truehd_wanted(false, true), "setting on, the attempt saw tv_speaker mid toggle");
+        assert!(super::truehd_wanted(true, true));
+        assert!(!super::truehd_wanted(false, false), "the owner's setting off stays off");
+    }
+
+    #[test]
+    fn the_log_names_the_gate_that_kept_truehd_off_hbr() {
+        use super::truehd_hbr_refusal as refusal;
+        assert_eq!(refusal(true, false, true, true), None, "every gate open: Sound Out and the lease decide");
+        assert_eq!(refusal(false, false, true, true), Some("the TrueHD passthrough setting is off"));
+        assert_eq!(
+            refusal(true, true, false, true),
+            Some("the DD+ carrier is off for this app run (an earlier play made no ES write)"),
+            "silent_route's switch-off outranks the carrier gate it closes"
+        );
+        assert_eq!(refusal(true, false, false, false), Some("no valid earc_route lease node in the sandbox"));
+        assert_eq!(refusal(true, false, false, true), Some("the DD+ carrier is not allowed on this firmware"));
     }
 
     #[test]
