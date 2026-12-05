@@ -62,6 +62,9 @@ const START_HOLD: Duration = Duration::from_secs(10);
 /// After a reconnect toggle: LG's connect and `start earc` follow the return to eARC within ~0.1 s,
 /// and an output that stays starved logs its next underflow within 2 s.
 const VERIFY: Duration = Duration::from_secs(3);
+/// A toggle that may have left Sound Out on the TV speaker: wait this long, then have the script
+/// put `external_arc` back (it acts only while its own "moved" marker exists); twice at most.
+const RESTORE_AFTER: Duration = Duration::from_secs(10);
 /// The root script: toggles Sound Out and restores `external_arc`. Its lock and state live in a
 /// root-only directory the app cannot read, so the app judges only its own toggle
 /// ([`Toggle::running`]); the script bounds itself to well under `root_exec`'s 60 s, so that flag
@@ -328,11 +331,69 @@ fn start_toggle(generation: u32, leaving: bool) -> bool {
 fn run(reason: &str) {
     let command = format!("NJ_REASON={reason}\n{SCRIPT}");
     let result = nj_platform::tv::root_exec(&command);
-    toggle().running = false;
-    match result {
+    match &result {
         Ok(out) => crate::player::log(&format!("earc reconnect: {}", out.trim())),
         Err(e) => crate::player::log(&format!("earc reconnect: root exec failed ({e})")),
     }
+    // Verify the end state from the app's side too: the output this toggle started from was
+    // external_arc, so a `tv_speaker` now is the toggle's, not the owner's.
+    let speaker = sound_output_now() == "tv_speaker";
+    toggle().running = false;
+    if needs_restore(&result, speaker) {
+        crate::player::log(&format!("earc reconnect: the {reason} toggle may have left Sound Out on the TV speaker; restoring"));
+        let _ = nj_base::task::spawn_small("earc restore", restore);
+    }
+}
+
+/// The sound output as LG reports it now (`tv_speaker`, `external_arc`, …; empty if unknown).
+fn sound_output_now() -> String {
+    use nj_platform::devcaps::sound_output;
+    let asked = sound_output::seq();
+    sound_output::refresh();
+    sound_output::fresh_since(asked, Duration::from_millis(1200)).label().to_string()
+}
+
+/// Must a toggle's end be repaired? When the root exec gave no answer (killed, timed out: the
+/// script may have stopped between the two switches), when the script reported a failure, or when
+/// Sound Out reads `tv_speaker` after it. Pure, for the tests.
+pub(crate) fn needs_restore(result: &Result<String, String>, speaker_after: bool) -> bool {
+    speaker_after || result.as_ref().map_or(true, |out| out.contains("FAILED"))
+}
+
+/// Has a restore run settled it (put back, already back, or nothing of ours to put back)?
+pub(crate) fn restore_settled(result: &Result<String, String>) -> bool {
+    result.as_ref().is_ok_and(|out| {
+        ["restored", "restore: already external_arc", "restore: no toggle left the output", "left alone"]
+            .iter()
+            .any(|word| out.contains(word))
+    })
+}
+
+/// Put `external_arc` back after a toggle that may have left the TV speaker selected: the script's
+/// restore mode acts only while its "moved" marker exists, so the owner's own choice of TV speaker
+/// is never overridden. Two tries, [`RESTORE_AFTER`] apart; this app's toggle flag is held during
+/// each so a playback start does not read the transient speaker.
+fn restore() {
+    for attempt in 1..=2 {
+        std::thread::sleep(RESTORE_AFTER);
+        {
+            let mut t = toggle();
+            if t.running {
+                continue; // another toggle of ours is running and restores at its own end
+            }
+            t.running = true;
+        }
+        let result = nj_platform::tv::root_exec(&format!("NJ_REASON=restore\n{SCRIPT}"));
+        toggle().running = false;
+        match &result {
+            Ok(out) => crate::player::log(&format!("earc reconnect: restore {attempt}: {}", out.trim())),
+            Err(e) => crate::player::log(&format!("earc reconnect: restore {attempt}: root exec failed ({e})")),
+        }
+        if restore_settled(&result) {
+            return;
+        }
+    }
+    crate::player::log("earc reconnect: Sound Out could not be put back to HDMI eARC; set it in the TV's settings");
 }
 
 /// The probe's answer: the uptime line, then the kernel-log lines.
@@ -689,6 +750,9 @@ exit 0
                     .replace("/media/developer/.earc-reconnect", &self.dir.join("state2").display().to_string())
                     .replace("/media/developer/earc_route.noreconnect", &self.dir.join("off").display().to_string())
                     .replace("cut -d' ' -f1 /proc/uptime", "date +%s")
+                    // Shorter bounds, so a run LG never answers takes seconds, not half a minute.
+                    .replace("DEADLINE=$((START + 25))", "DEADLINE=$((START + 3))")
+                    .replace("$((DEADLINE + 8))", "$((DEADLINE + 2))")
             }
             /// Runs the script under `shell` with `NJ_REASON=reason`; its stdout.
             pub fn run(&self, shell: &Path, reason: &str) -> String {
@@ -760,6 +824,57 @@ exit 0
             assert!(out.contains("skip: no private state directory"), "{shell:?}: {out}");
             assert!(!std::fs::read_to_string(b.dir.join("calls")).is_ok_and(|c| !c.is_empty()), "{shell:?}: no toggle");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_stopped_between_the_two_switches_puts_external_arc_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for shell in script::shells() {
+            // SIGTERM right after LG switched to the TV speaker: the exit trap switches back.
+            let b = script::Bench::new("term");
+            b.touch("kill-on-tv_speaker");
+            let out = b.run(&shell, "first-play");
+            assert!(out.contains("restored external_arc on exit"), "{shell:?}: {out}");
+            assert_eq!(b.output(), "external_arc", "{shell:?}");
+            assert!(!b.state().join("moved").exists(), "{shell:?}");
+            // LG never goes back to external_arc: FAILED, and the marker stays for a later restore.
+            let b = script::Bench::new("refuse");
+            b.touch("refuse-external_arc");
+            let out = b.run(&shell, "first-play");
+            assert!(out.contains("FAILED"), "{shell:?}: {out}");
+            assert_eq!(b.output(), "tv_speaker");
+            assert!(b.state().join("moved").exists(), "{shell:?}");
+            std::fs::remove_file(b.dir.join("refuse-external_arc")).unwrap();
+            assert!(b.run(&shell, "restore").contains("restored: tv_speaker -> external_arc"), "{shell:?}");
+            assert_eq!(b.output(), "external_arc");
+            // A SIGKILLed run (no trap at all) left tv_speaker and its marker: restore mode fixes it.
+            let b = script::Bench::new("kill");
+            std::fs::create_dir(b.state()).unwrap();
+            std::fs::set_permissions(b.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(b.state().join("moved"), b"").unwrap();
+            b.set_output("tv_speaker");
+            assert!(b.run(&shell, "restore").contains("restored"), "{shell:?}");
+            assert_eq!(b.output(), "external_arc");
+            // No marker: the TV speaker is the owner's choice and stays.
+            b.set_output("tv_speaker");
+            assert!(b.run(&shell, "restore").contains("restore: no toggle left the output"), "{shell:?}");
+            assert_eq!(b.output(), "tv_speaker");
+        }
+    }
+
+    #[test]
+    fn a_toggle_that_may_have_left_the_tv_speaker_is_restored() {
+        use super::{needs_restore, restore_settled};
+        assert!(!needs_restore(&Ok("reconnect: done: tv_speaker -> external_arc\n".into()), false));
+        assert!(!needs_restore(&Ok("reconnect: skip: off switch\n".into()), false));
+        assert!(needs_restore(&Ok("reconnect: FAILED: sound output left at 'tv_speaker'\n".into()), false));
+        assert!(needs_restore(&Err("Homebrew Channel did not answer".into()), false), "killed or timed out");
+        assert!(needs_restore(&Ok("reconnect: done: tv_speaker -> external_arc\n".into()), true), "the app reads tv_speaker after it");
+        assert!(restore_settled(&Ok("reconnect: restored: tv_speaker -> external_arc\n".into())));
+        assert!(restore_settled(&Ok("reconnect: restore: no toggle left the output\n".into())));
+        assert!(!restore_settled(&Ok("reconnect: skip: another reconnect is running\n".into())), "try again");
+        assert!(!restore_settled(&Err("Homebrew Channel did not answer".into())));
     }
 
     #[cfg(unix)]
