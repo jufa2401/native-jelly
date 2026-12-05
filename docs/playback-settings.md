@@ -129,7 +129,10 @@ leased 8-channel link. On webOS 5 only, `player/earc_reconnect.rs` therefore rea
 after a lease is taken and, only when it shows that underflow, that mixing connect, or a leased
 connect that kept LG's mixing flag, runs `earc-reconnect.sh` as root through Homebrew Channel (Sound
 Out → TV speaker → HDMI eARC, restored in the same run; the app's own LS2 groups don't allow the
-settings call), then looks once more 3 s later and logs whether LG started the output. The same
+settings call), then looks once more 3 s later and logs whether LG started the output. After a seek (a lease taken
+again within 1.5 s of the last one ending, with LG's output still running) a single underflow is the
+reload's own gap, so the check looks at 8 s and again 5 s later and toggles only when the underflow
+repeats. The same
 script runs when a lease LG used ends and no new one follows within 1.5 s: at once when the app is
 in the background or the next Load is not HBR (an audio-track switch from TrueHD to AC-3, another
 title), but after a stop in the foreground (Back) only once the app leaves the foreground (Home,
