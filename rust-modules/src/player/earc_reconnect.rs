@@ -53,6 +53,9 @@ use std::time::{Duration, Instant};
 const MAJOR: u32 = 5;
 /// Lease -> Load -> preroll -> first ES writes takes about 2 s; LG's underflow line repeats every 2 s.
 const SETTLE: Duration = Duration::from_secs(5);
+/// A reload's lease (seek): the gap underflow of the reload itself must have passed, and a second
+/// look [`SETTLE`] later shows whether the silence persists.
+const RELOAD_SETTLE: Duration = Duration::from_secs(8);
 /// A moved lease: LG's connect follows the decoder's open within ~0.1 s (kernel log), so look soon.
 const MOVED_SETTLE: Duration = Duration::from_millis(1500);
 /// A seek or same-track reload releases and re-takes the lease within well under a second.
@@ -86,6 +89,9 @@ const MARKER: &str = "nj-earc-probe-";
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 /// When the current lease was taken: a moved lease's check reads the kernel log from there.
 static LEASE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// When the last lease LG used ended: a lease taken again within [`LEAVE_GRACE`] is a reload (a
+/// seek, the same track reloaded), whose output was already running for the previous lease.
+static RELEASED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// The app holds the screen (SDL lifecycle, `app::run`): a leave toggle waits until it does not.
 static FOREGROUND: AtomicBool = AtomicBool::new(true);
 /// The generation of a leave toggle parked until the app leaves the foreground; 0 = none.
@@ -150,13 +156,27 @@ pub(crate) fn lease_changed(taken: bool, released: bool) {
     if job == Job::Leave {
         LEAVE_PENDING.store(generation, Ordering::Release);
     }
+    let reload = {
+        let mut released = RELEASED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let reload = taken && released.is_some_and(|at| started.duration_since(at) < LEAVE_GRACE);
+        if released_lease(taken, job == Job::Leave) {
+            *released = Some(started);
+        }
+        reload
+    };
     if !applies() {
         return;
     }
     let _ = nj_base::task::spawn_small("earc reconnect", move || match job {
-        Job::Check => check(generation, started, SETTLE, "first-play"),
+        Job::Check if reload => check(generation, started, RELOAD_SETTLE, "reload", true),
+        Job::Check => check(generation, started, SETTLE, "first-play", false),
         Job::Leave => leave(generation),
     });
+}
+
+/// A lease change that ended a lease LG used without taking a new one.
+fn released_lease(taken: bool, released: bool) -> bool {
+    !taken && released
 }
 
 /// Called by `es_carrier::decoder_assigned` after it moved the held lease to the decoder LG gave
@@ -169,7 +189,7 @@ pub(crate) fn lease_moved() {
         return;
     }
     let started = LEASE_AT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(Instant::now);
-    let _ = nj_base::task::spawn_small("earc reconnect", move || check(generation, started, MOVED_SETTLE, "lease-moved"));
+    let _ = nj_base::task::spawn_small("earc reconnect", move || check(generation, started, MOVED_SETTLE, "lease-moved", false));
 }
 
 /// Held by a playback start from before it reads Sound Out until it has decided on the lease, so
@@ -249,7 +269,7 @@ fn current(generation: u32) -> bool {
     GENERATION.load(Ordering::Acquire) == generation
 }
 
-fn check(generation: u32, started: Instant, first: Duration, reason: &str) {
+fn check(generation: u32, started: Instant, first: Duration, reason: &str, reload: bool) {
     // A slow Load (a resume over the network) may not have connected by the first look: look once
     // more when the log shows nothing yet.
     for attempt in 0..2 {
@@ -271,8 +291,8 @@ fn check(generation: u32, started: Instant, first: Duration, reason: &str) {
         // The lease's moment on the kernel clock, a little early so LG's first connect line counts.
         // `Instant` is CLOCK_MONOTONIC, which, like printk's clock, stops during a suspend.
         let t0 = now - started.elapsed().as_secs_f64() - 0.5;
-        match judge(&lines, t0) {
-            Verdict::Fine(NOTHING_YET) if attempt == 0 => continue,
+        match judge(&lines, t0, reload) {
+            Verdict::Fine(NOTHING_YET | ONE_UNDERFLOW) if attempt == 0 => continue,
             Verdict::Fine(why) => crate::player::log(&format!("earc reconnect: not needed ({why})")),
             Verdict::Reconnect(why) => {
                 if start_toggle(generation, false) {
@@ -301,7 +321,7 @@ fn verify(generation: u32, toggled: Instant, reason: &str) {
         return;
     };
     let t0 = now - toggled.elapsed().as_secs_f64() - 0.5;
-    crate::player::log(&format!("earc reconnect: after the {reason} toggle: {}", after_toggle(&judge(&lines, t0))));
+    crate::player::log(&format!("earc reconnect: after the {reason} toggle: {}", after_toggle(&judge(&lines, t0, false))));
 }
 
 /// The app-log wording of [`verify`]'s verdict.
@@ -511,6 +531,9 @@ pub(crate) fn parse_probe(reply: &str) -> Option<(f64, Vec<&str>)> {
 
 /// [`judge`]'s answer when the log shows neither a problem nor LG's own start.
 const NOTHING_YET: &str = "no underflow and no mixing connect";
+/// [`judge`]'s answer for a reload whose log shows a single underflow: the gap of the reload itself
+/// as often as a starved output, so the check looks again rather than toggling mid-film.
+const ONE_UNDERFLOW: &str = "one underflow after a reload, not repeated";
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Verdict {
@@ -528,7 +551,15 @@ fn stamp(line: &str) -> Option<f64> {
 /// Did LG start the eARC output for the lease taken at kernel time `t0`? Reads only lines at or
 /// after `t0`. An underflow in the second after LG's own `start earc` is its summary of the
 /// pre-start gap, not a starved output.
-pub(crate) fn judge(lines: &[&str], t0: f64) -> Verdict {
+///
+/// How many underflow lines make a starved output: LG prints the first underflow of a starved
+/// output and then only counts the rest (`(ignored: N)`) until the output restarts, so on a fresh
+/// lease one line is all a silent play ever shows (0.12.91/0.12.92 logs: 171.88 then nothing until
+/// the toggle's `start earc` at 177.73; 392.29 then nothing for 35 s) and one is enough. A `reload`
+/// (seek, same track reloaded: the output kept running for the previous lease) logs a gap
+/// underflow while it plays on fine, so there it takes a second underflow line, i.e. silence that
+/// persists past LG's own suppression; a single one answers [`ONE_UNDERFLOW`].
+pub(crate) fn judge(lines: &[&str], t0: f64, reload: bool) -> Verdict {
     let mut last_start: Option<f64> = None;
     let mut underflows = Vec::new();
     let mut last_connect: Option<&str> = None;
@@ -545,7 +576,8 @@ pub(crate) fn judge(lines: &[&str], t0: f64) -> Verdict {
             last_connect = Some(line);
         }
     }
-    if underflows.iter().any(|&u| last_start.is_none_or(|s| u > s + 1.0)) {
+    let starved = underflows.iter().filter(|&&u| last_start.is_none_or(|s| u > s + 1.0)).count();
+    if starved >= if reload { 2 } else { 1 } {
         return Verdict::Reconnect("the eARC output underflows");
     }
     if last_connect.is_some_and(|l| l.contains("arc_bypass 0")) {
@@ -557,7 +589,9 @@ pub(crate) fn judge(lines: &[&str], t0: f64) -> Verdict {
     if last_connect.is_some_and(|l| l.contains("arc_bypass 1") && l.contains("mixing 1 ")) {
         return Verdict::Reconnect("LG's leased eARC connect kept mixing (lease on another decoder)");
     }
-    if last_start.is_some() {
+    if starved > 0 {
+        Verdict::Fine(ONE_UNDERFLOW)
+    } else if last_start.is_some() {
         Verdict::Fine("LG started the eARC output")
     } else {
         Verdict::Fine(NOTHING_YET)
@@ -589,31 +623,31 @@ mod tests {
 
     #[test]
     fn the_silent_first_play_signature_asks_for_a_reconnect() {
-        assert_eq!(judge(SILENT_FIRST, 62.5), Verdict::Reconnect("the eARC output underflows"));
+        assert_eq!(judge(SILENT_FIRST, 62.5, false), Verdict::Reconnect("the eARC output underflows"));
     }
 
     #[test]
     fn a_started_output_with_its_summary_underflow_is_left_alone() {
-        assert_eq!(judge(PASSING, 38519.8), Verdict::Fine("LG started the eARC output"));
+        assert_eq!(judge(PASSING, 38519.8, false), Verdict::Fine("LG started the eARC output"));
     }
 
     #[test]
     fn an_underflow_that_goes_on_after_start_earc_still_counts() {
         let mut lines = PASSING.to_vec();
         lines.push("<6>[38523.000000] irq_out 0x604b75b0 NOT do_underflow. 344: (ignored: 900) earc: underflow..");
-        assert_eq!(judge(&lines, 38519.8), Verdict::Reconnect("the eARC output underflows"));
+        assert_eq!(judge(&lines, 38519.8, false), Verdict::Reconnect("the eARC output underflows"));
     }
 
     #[test]
     fn lg_mixing_instead_of_bypassing_asks_for_a_reconnect() {
-        assert_eq!(judge(MIXING, 460.0), Verdict::Reconnect("LG connected eARC without bypass (mixing)"));
+        assert_eq!(judge(MIXING, 460.0, false), Verdict::Reconnect("LG connected eARC without bypass (mixing)"));
     }
 
     #[test]
     fn lines_from_before_the_lease_are_ignored() {
-        assert_eq!(judge(SILENT_FIRST, 70.0), Verdict::Fine("no underflow and no mixing connect"));
-        assert_eq!(judge(MIXING, 461.0), Verdict::Fine("no underflow and no mixing connect"));
-        assert_eq!(judge(&["no stamp: earc: underflow", "[garbage] earc: underflow"], 0.0), Verdict::Fine("no underflow and no mixing connect"));
+        assert_eq!(judge(SILENT_FIRST, 70.0, false), Verdict::Fine("no underflow and no mixing connect"));
+        assert_eq!(judge(MIXING, 461.0, false), Verdict::Fine("no underflow and no mixing connect"));
+        assert_eq!(judge(&["no stamp: earc: underflow", "[garbage] earc: underflow"], 0.0, false), Verdict::Fine("no underflow and no mixing connect"));
     }
 
     /// After a suspend, /proc/uptime runs ahead of the printk clock by the time asleep: the marker's
@@ -628,9 +662,9 @@ mod tests {
         assert_eq!(now, 338.2, "the marker's stamp, not the uptime (3785 s of suspend)");
         assert_eq!(lines.len(), 2, "the marker is not a log line to judge");
         // The check 5 s after the lease: t0 = now - 5 - 0.5.
-        assert_eq!(judge(&lines, now - 5.5), Verdict::Reconnect("the eARC output underflows"));
+        assert_eq!(judge(&lines, now - 5.5, false), Verdict::Reconnect("the eARC output underflows"));
         // With the uptime as "now" the same lines would all fall before t0.
-        assert_eq!(judge(&lines, 4123.45 - 5.5), Verdict::Fine("no underflow and no mixing connect"));
+        assert_eq!(judge(&lines, 4123.45 - 5.5, false), Verdict::Fine("no underflow and no mixing connect"));
         // No marker (kmsg not writable): the uptime is the fallback.
         assert_eq!(parse_probe("12.5\n[ 1.0] a\n").unwrap().0, 12.5);
     }
@@ -662,16 +696,16 @@ mod tests {
     #[test]
     fn a_leased_connect_that_kept_mixing_asks_for_a_reconnect() {
         assert_eq!(
-            judge(LEASE_ON_THE_OTHER_DECODER, 171.0),
+            judge(LEASE_ON_THE_OTHER_DECODER, 171.0, false),
             Verdict::Reconnect("LG's leased eARC connect kept mixing (lease on another decoder)")
         );
         // After the move and the toggle LG connects for the right decoder: mixing 0, left alone.
         let mut lines = LEASE_ON_THE_OTHER_DECODER.to_vec();
         lines.push("[  173.900000] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1");
         lines.push("[  173.901000] aud_imc      NOT (01478:01478) aud1  1238:  162.7]  irq_out 0x604b75b0 NOT  irqout_init. 800: start earc");
-        assert_eq!(judge(&lines, 171.0), Verdict::Fine("LG started the eARC output"));
+        assert_eq!(judge(&lines, 171.0, false), Verdict::Fine("LG started the eARC output"));
         // The pre-lease connect of an earlier play does not count.
-        assert_eq!(judge(LEASE_ON_THE_OTHER_DECODER, 172.0), Verdict::Fine("no underflow and no mixing connect"));
+        assert_eq!(judge(LEASE_ON_THE_OTHER_DECODER, 172.0, false), Verdict::Fine("no underflow and no mixing connect"));
     }
 
     /// Process-global toggle state; the tests that touch it take this lock.
@@ -728,10 +762,10 @@ mod tests {
 
     #[test]
     fn the_replay_after_the_leave_toggle_is_starved_and_the_unleased_start_does_not_count() {
-        assert_eq!(judge(REPLAY_AFTER_LEAVE_TOGGLE, 391.38), Verdict::Reconnect("the eARC output underflows"));
+        assert_eq!(judge(REPLAY_AFTER_LEAVE_TOGGLE, 391.38, false), Verdict::Reconnect("the eARC output underflows"));
         // Even read from before the leave toggle, LG's `start earc` for the unleased route is 14 s
         // before the leased underflow: it is not a start for this lease.
-        assert_eq!(judge(REPLAY_AFTER_LEAVE_TOGGLE, 377.0), Verdict::Reconnect("the eARC output underflows"));
+        assert_eq!(judge(REPLAY_AFTER_LEAVE_TOGGLE, 377.0, false), Verdict::Reconnect("the eARC output underflows"));
     }
 
     /// The same boot's first play: lease moved to decoder 0 before LG's connect (mixing 0), output
@@ -748,12 +782,12 @@ mod tests {
     #[test]
     fn the_after_toggle_look_tells_a_started_output_from_a_starved_one() {
         // The lease-moved check at ~334.8 saw the first two lines only.
-        assert_eq!(judge(&FIRST_PLAY_AND_ITS_TOGGLE[..2], 332.9), Verdict::Reconnect("the eARC output underflows"));
+        assert_eq!(judge(&FIRST_PLAY_AND_ITS_TOGGLE[..2], 332.9, false), Verdict::Reconnect("the eARC output underflows"));
         // After the toggle (started ~339.0): LG's leased start, the underflow summary before it ignored.
-        let after = super::after_toggle(&judge(FIRST_PLAY_AND_ITS_TOGGLE, 338.5));
+        let after = super::after_toggle(&judge(FIRST_PLAY_AND_ITS_TOGGLE, 338.5, false));
         assert_eq!(after, "fine (LG started the eARC output)");
         assert_eq!(
-            super::after_toggle(&judge(REPLAY_AFTER_LEAVE_TOGGLE, 391.38)),
+            super::after_toggle(&judge(REPLAY_AFTER_LEAVE_TOGGLE, 391.38, false)),
             "STILL BROKEN (the eARC output underflows); no further toggle"
         );
     }
@@ -779,6 +813,37 @@ mod tests {
         assert_eq!(super::take_parked(&foreground, &pending), None);
         assert!(!super::park(&foreground, &pending, 8));
         assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    /// A seek on TrueHD reloads: release, then a lease again within LEAVE_GRACE while LG's output
+    /// keeps running. A single gap underflow then is no reason to toggle Sound Out mid-film; one
+    /// that repeats is. A fresh lease's single underflow still is (that is all a silent play logs).
+    #[test]
+    fn a_single_underflow_after_a_seek_does_not_toggle_but_a_repeated_one_does() {
+        const SEEK: &[&str] = &[
+            "<6>[ 1200.300000] aud_imc      NOT (01478:01478) aud1  1238:  1189.1]  mod_arc 0x604b75b0 ERR  _ArcCmd_Start. 417: ARC START Error - ARC is already Running. 2",
+            "<6>[ 1200.310000] aud_imc      NOT (01478:01478) aud1  1238:  1189.1]  irq_out 0x604ab568 NOT  do_underflow. 344: (ignored:  3)      earc: underflow..",
+            "<6>[ 1200.330000] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+        ];
+        assert_eq!(judge(SEEK, 1199.5, true), Verdict::Fine(super::ONE_UNDERFLOW), "first look: look again");
+        let mut repeated = SEEK.to_vec();
+        repeated.push("<6>[ 1206.400000] aud_imc      NOT (01478:01478) aud1  1238:  1195.2]  irq_out 0x604ab568 NOT  do_underflow. 344: (ignored:310)      earc: underflow..");
+        assert_eq!(judge(&repeated, 1199.5, true), Verdict::Reconnect("the eARC output underflows"), "silence that persists");
+        assert_eq!(judge(SEEK, 1199.5, false), Verdict::Reconnect("the eARC output underflows"), "a fresh lease");
+        // The real starved replay of 2026-12-05 (one line, 35 s of silence) is a fresh lease.
+        assert_eq!(judge(REPLAY_AFTER_LEAVE_TOGGLE, 391.38, false), Verdict::Reconnect("the eARC output underflows"));
+    }
+
+    #[test]
+    fn a_lease_taken_again_right_after_a_release_is_a_reload() {
+        let _g = TOGGLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        super::lease_changed(true, false);
+        super::lease_changed(false, true); // seek: teardown releases
+        let at = *super::RELEASED_AT.lock().unwrap();
+        assert!(at.is_some_and(|at| at.elapsed() < super::LEAVE_GRACE), "the release is remembered");
+        assert!(super::released_lease(false, true));
+        assert!(!super::released_lease(true, true), "a reload that re-takes it is not an end");
+        assert!(!super::released_lease(false, false));
     }
 
     /// TrueHD -> AC-3 track switch in the foreground: the AC-3 Load decides without a lease after the

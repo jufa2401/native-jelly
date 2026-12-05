@@ -2,7 +2,7 @@
 # upstream). Sound Out -> TV speaker -> HDMI eARC, restored in the same run.
 #
 # Runs as root: Native Jelly sends it through Homebrew Channel's exec (player/earc_reconnect.rs)
-# with NJ_REASON first-play, lease-moved, leave-hbr or restore, and plain POSIX sh is enough (no
+# with NJ_REASON first-play, lease-moved, reload, leave-hbr or restore, and plain POSIX sh is enough (no
 # bash features; `shellcheck -s sh` clean). Prints one "reconnect: <result>" line.
 #
 # - State (lock, per-reason stamps, the "moved" marker, the log) lives in a root-owned 0700
@@ -18,7 +18,7 @@
 #   about 25 s (Homebrew Channel's exec gives the app 60 s). Off switch:
 #   /media/developer/earc_route.noreconnect.
 why=${NJ_REASON:-manual}
-case $why in first-play|lease-moved|leave-hbr|restore|manual) ;; *) why=manual ;; esac
+case $why in first-play|lease-moved|reload|leave-hbr|restore|manual) ;; *) why=manual ;; esac
 OFF=/media/developer/earc_route.noreconnect
 DIR=
 locked=0
