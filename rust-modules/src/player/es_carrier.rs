@@ -306,7 +306,7 @@ fn release_needs_reconnect(released: bool, engaged: bool) -> bool {
 
 /// Is the earc_route lease held right now?
 pub(crate) fn lease_held() -> bool {
-    LEASE.lock().map(|l| l.is_some()).unwrap_or(false)
+    LEASE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// Start or stop swapping LG's ES writes; both clear the queue and the counters. With HBR
