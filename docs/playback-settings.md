@@ -107,7 +107,9 @@ the installer, which checks its root-owned copies against the same values before
 (`player/hbr_support.rs`). It installs the module, its boot hook and the node
 (`/dev/earc_route`), opened only when `/sys/dev/char/<major>:<minor>/uevent` names `earc_route`,
 because its number changes per load. During a playback the app writes `2` to the node and writes
-4x larger bursts, and closes it when playback ends. Without the node nothing changes. Tested on an
+4x larger bursts. When the HBR track ends (stop, seek reload, audio-track switch, suspend or error)
+it writes `0`, which ends the lease even if another reference to the open file survives, and
+closes the node. Without the node nothing changes. Tested on an
 LG C1 (webOS 6) with a Sony STR-DN1080 (DTS-HD MA, DTS:X and TrueHD Atmos with picture) and with an
 LG soundbar on eARC. On webOS 5 the app offers no download (the pinned module is built for the C1's
 kernel): an LG CX runs Mokto's CX build of `earc_route` (`Mokto/earc_route`, release
