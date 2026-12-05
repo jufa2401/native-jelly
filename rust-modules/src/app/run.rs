@@ -767,12 +767,17 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
     }
     if et == SDL_QUIT {
         app.running = false;
+        // LG CX HBR: a leave toggle parked by a stop in the foreground runs on the way out.
+        crate::player::earc_reconnect::app_backgrounded();
     } else if et == 0x103 || et == 0x104 {
         // WILL/DID ENTER BACKGROUND
         log(&format!(
             "LIFECYCLE: background (playing={})",
             matches!(app.route(), AppArg::Player) as i32
         ));
+        // LG CX HBR: an eARC leave toggle parked by a stop in the foreground runs now, and the
+        // suspend below (a play in progress) toggles once its lease is released.
+        crate::player::earc_reconnect::app_backgrounded();
         // **The TELEVISION'S KEYBOARD goes with the panel, and it is not ours to keep.**
         // The compositor tears its own IME down when it takes the screen away, and it
         // tells the app nothing — so a field left `editing` comes back to the
@@ -869,6 +874,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // `will` and `did` and the app is told nothing about which of the two it will get first;
         // `Navigation::resume` is idempotent, so the pair is safe and a lost one is not.
         super::bridge::foreground(&mut app.pages);
+        crate::player::earc_reconnect::app_foregrounded();
         if et == 0x106 {
             // Nothing proves the television is still on the network the person allowed
             // unencrypted connections on: every plaintext grant ends here, and each server that

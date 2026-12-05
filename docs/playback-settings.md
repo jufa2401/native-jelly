@@ -121,6 +121,23 @@ kernel): an LG CX runs Mokto's CX build of `earc_route` (`Mokto/earc_route`, rel
 `nativejelly-hbr.sh`'s `nodes`). Tested on an OLED65CX6LA (04.64.00) with an LG SN10YG on eARC:
 TrueHD 5.1 as MAT at 8 channels x 192 kHz, every channel of a channel-ID clip in its own speaker.
 
+**Local CX build only (not upstream).** On the CX, LG does not reconnect its eARC output around a
+lease by itself: the first HBR play after the module came up can start no eARC output at all
+(`earc: underflow` in the kernel log), LG can be left mixing to PCM after a reboot (`encoderOutput
+NONE(0) arc_bypass 0`), and after a switch from the TrueHD track to the AC-3 one it can keep the
+leased 8-channel link. On webOS 5 only, `player/earc_reconnect.rs` therefore reads the kernel log 5 s
+after a lease is taken and, only when it shows that underflow, that mixing connect, or a leased
+connect that kept LG's mixing flag, runs `earc-reconnect.sh` as root through Homebrew Channel (Sound
+Out → TV speaker → HDMI eARC, restored in the same run; the app's own LS2 groups don't allow the
+settings call), then looks once more 3 s later and logs whether LG started the output. The same
+script runs when a lease LG used ends and no new one follows within 1.5 s, but only once the app has
+left the foreground (Home, another app, quit): a stop in the foreground (Back) parks it until then,
+and a new lease cancels it. A playback start waits for a toggle in flight before it reads the sound
+output, and holds a pending one back until it has decided on its lease. It does nothing unless the
+output is `external_arc`, at most once per 20 s for each of those reasons, and never when
+`/media/developer/earc_route.noreconnect` exists. If LG had already connected for the guessed
+decoder when the lease moved to the decoder LG named, the check runs 1.5 s after the move.
+
 ## Jellyfin user preferences
 
 **Audio & subtitles** edits the four playback fields of the signed-in user's Jellyfin

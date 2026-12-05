@@ -57,6 +57,9 @@ static LAST_DECODER: AtomicU32 = AtomicU32::new(FIRST_GUESS);
 const FIRST_GUESS: u32 = 1;
 /// earc_route takes "0" to "2", i.e. renderer indexes 0 and 1.
 const MAX_INDEX: u32 = 1;
+/// LG used the held lease: the player got its audio decoder or made an ES write. A lease released
+/// before that (the app went back to the background during the Load) left LG's eARC untouched.
+static ENGAGED: AtomicBool = AtomicBool::new(false);
 /// One queued chunk: `(offset, bytes)` segments, every other byte of the chunk is zero. Stored
 /// without the zero padding (a DTS-HD MA chunk carries about 7.7 KB, a TrueHD one at 5 Mb/s about
 /// 20 KB), so two minutes of read-ahead stay in the tens of MB.
@@ -279,16 +282,31 @@ pub(crate) fn decoder_assigned(port: u32) {
     if lease.is_none() {
         return; // not an HBR playback
     }
+    ENGAGED.store(true, Ordering::Release);
     LAST_DECODER.store(port.min(MAX_INDEX), Ordering::Relaxed);
     let from = LEASED_INDEX.load(Ordering::Acquire);
     match follow_decoder(major, &mut *lease, from, port) {
         Ok(false) => crate::player::log(&format!("es_carrier: LG gave this play audio decoder {port}, the leased index")),
         Ok(true) => {
             LEASED_INDEX.store(port, Ordering::Release);
+            drop(lease);
             crate::player::log(&format!("es_carrier: LG gave this play audio decoder {port}; lease moved from index {from} to {port}"));
+            // LG may already have connected for the guessed decoder: have it connect again.
+            super::earc_reconnect::lease_moved();
         }
         Err(e) => crate::player::log(&format!("es_carrier: LG gave this play audio decoder {port}; lease left at index {from} ({e})")),
     }
+}
+
+/// A released lease asks LG to reconnect eARC only when LG used it: a lease taken and given back
+/// before the player had a decoder (the app sent to the background during the Load) changed nothing.
+fn release_needs_reconnect(released: bool, engaged: bool) -> bool {
+    released && engaged
+}
+
+/// Is the earc_route lease held right now?
+pub(crate) fn lease_held() -> bool {
+    LEASE.lock().map(|l| l.is_some()).unwrap_or(false)
 }
 
 /// Start or stop swapping LG's ES writes; both clear the queue and the counters. With HBR
@@ -299,9 +317,13 @@ pub(crate) fn decoder_assigned(port: u32) {
 /// Every route change passes here first: `engine::teardown` calls `set_on(false)` for a stop,
 /// seek reload, audio-track switch, suspend or error release, and `start_bufferfeed` decides again
 /// for the new Load. So a lease never outlives the HBR track, and a track that is not routed via
-/// HBR never gets one.
+/// HBR never gets one. On the CX LG does not reconnect its eARC output for either change on its
+/// own: [`super::earc_reconnect`] (local CX build).
 pub(crate) fn set_on(on: bool) -> bool {
     clear();
+    // Read before the counters reset: did LG use the lease about to be released?
+    let wrote = SWAPPED.load(Ordering::Relaxed) + MISSED.load(Ordering::Relaxed) + RETRIED.load(Ordering::Relaxed) > 0;
+    let engaged = ENGAGED.swap(false, Ordering::AcqRel) || (WIDE.load(Ordering::Acquire) && wrote);
     for c in [&SWAPPED, &MISSED, &OTHER, &CORE_ONLY, &DROPPED, &RETRIED] {
         LAST_FAILED.store(false, Ordering::Relaxed);
         c.store(0, Ordering::Relaxed);
@@ -309,14 +331,19 @@ pub(crate) fn set_on(on: bool) -> bool {
     let major = nj_platform::tv::device::info().major;
     let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
     let guess = lease_guess(major, LAST_DECODER.load(Ordering::Relaxed));
-    let (wide, _released) = switch_lease(&mut *lease, on && hbr_available(), guess, open_lease);
+    let (wide, released) = switch_lease(&mut *lease, on && hbr_available(), guess, open_lease);
     LEASED_INDEX.store(guess, Ordering::Release);
     drop(lease);
+    if released && !engaged {
+        crate::player::log("es_carrier: the lease ended before LG used it; no eARC reconnect");
+    }
+    let released = release_needs_reconnect(released, engaged);
     let on = armed(major, on, wide);
     WIDE.store(wide, Ordering::Release);
     TRUEHD.store(false, Ordering::Release);
     ON.store(on, Ordering::Release);
     nj_es_armed.store(i32::from(on), Ordering::Release);
+    super::earc_reconnect::lease_changed(wide, released);
     wide
 }
 
@@ -995,6 +1022,24 @@ mod tests {
         assert_eq!(super::lease_value(0), "1");
         assert_eq!(super::lease_value(1), "2");
         assert_eq!(super::lease_value(7), "2", "never a value the module refuses");
+    }
+
+    #[test]
+    fn a_track_switch_and_a_seek_plan_the_reconnect_jobs() {
+        use super::super::earc_reconnect::{plan, Job};
+        // TrueHD -> AC-3 track: lease taken (check), released (leave), the AC-3 Load takes none.
+        assert_eq!(plan(true, false), Some(Job::Check));
+        assert_eq!(plan(false, true), Some(Job::Leave));
+        assert_eq!(plan(false, false), None, "the AC-3 Load takes no lease");
+        // A lease that could not be taken plans nothing.
+        assert_eq!(plan(false, false), None);
+    }
+
+    #[test]
+    fn only_a_lease_lg_used_asks_for_a_reconnect_when_it_ends() {
+        assert!(super::release_needs_reconnect(true, true));
+        assert!(!super::release_needs_reconnect(true, false), "backgrounded during the Load: LG never connected for it");
+        assert!(!super::release_needs_reconnect(false, true));
     }
 
     #[test]

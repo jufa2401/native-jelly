@@ -1139,9 +1139,16 @@ fn receiver_ready(wanted: bool, what: &str) -> bool {
     if !wanted {
         return false;
     }
+    // A Sound Out toggle of the eARC reconnect (LG CX) passes through `tv_speaker` for 2-4 s: wait
+    // for it rather than read it, and never take its transient speaker for the owner's choice.
+    let toggling = crate::player::earc_reconnect::wait_for_toggle();
     let asked = nj_platform::devcaps::sound_output::seq();
     nj_platform::devcaps::sound_output::refresh();
-    let output = nj_platform::devcaps::sound_output::fresh_since(asked, std::time::Duration::from_millis(1200));
+    let mut output = nj_platform::devcaps::sound_output::fresh_since(asked, std::time::Duration::from_millis(1200));
+    if crate::player::earc_reconnect::transient_speaker(output.label(), toggling) {
+        log("start_bufferfeed: sound output reads tv_speaker mid eARC reconnect toggle; counting it as external_arc");
+        output = nj_platform::devcaps::sound_output::SoundOutput::named("external_arc");
+    }
     let ready = output.is_receiver();
     log(&format!(
         "start_bufferfeed: {what} to a receiver {} (sound output {})",
@@ -1706,6 +1713,8 @@ fn start_bufferfeed_inner(
             // Lossless audio: TrueHD as MAT bursts on the HBR carrier instead of the AC-3 converter; only
             // when the earc_route lease is granted (MAT needs the 8-channel link).
             let caps = crate::route::attempt_caps(ps);
+            // Until the lease is decided, a pending leave-HBR toggle waits (`earc_reconnect`).
+            let play_start = crate::player::earc_reconnect::PlayStart::begin();
             let truehd = converted
                 && nj_platform::devcaps::audio_codec_id(&codec).as_ref() == "truehd"
                 && caps.truehd_passthrough
@@ -1728,6 +1737,7 @@ fn start_bufferfeed_inner(
             let hbr = if truehd { true } else { crate::player::es_carrier::set_on(carrier) };
             // webOS 5 arms the carrier only with the HBR lease: without it, DTS keeps the PCM core.
             let carrier = carrier && crate::player::es_carrier::on();
+            drop(play_start);
             if carrier {
                 log(&format!("start_bufferfeed: DTS-HD over the DD+ pass-through carrier ({})", if hbr { "HBR" } else { "192 kHz" }));
             }

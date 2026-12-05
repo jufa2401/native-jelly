@@ -1,0 +1,621 @@
+//! LG CX (webOS 5) with the `earc_route` HBR module: make LG reconnect its eARC output around a
+//! lease, which LG itself does not do.
+//!
+//! Measured on an OLED65CX6LA (04.64.00) with an LG SN10YG on eARC (`~/workspace/earc-cx-port`):
+//! - **First HBR play after the module came up is silent.** LG skips the leased connect when its
+//!   eARC output already sits on an ES renderer with the same encoded type (6, which LG also uses
+//!   for this bar's DD+), so `irqout_init: start earc` never runs and the eARC IRQ output underflows
+//!   (`earc: underflow` every 2 s) for the whole session. A connect that LG really runs while the
+//!   lease is held fixes it (a fresh app start, or LG re-running its eARC setup mid-play).
+//! - **After a reboot LG can be left mixing** (`_earc_connect_output ... encoderOutput NONE(0)
+//!   arc_bypass 0`): eARC carries LG's PCM mix instead of the bitstream, so every HBR play is silent.
+//!   Sound Out -> TV speaker -> HDMI eARC restored `BYPASS(5) arc_bypass 1`.
+//! - **Leaving HBR** (a track switch from TrueHD to the AC-3 track, stop, suspend): the lease is
+//!   gone, but LG keeps the eARC output configured as the leased 8 ch / 192 kHz bypass until its
+//!   next full connect, and a 2-channel DD+/AC-3 burst stream on that link is noise.
+//!
+//! The app cannot reach LG's audio driver, and its LS2 groups (`public` + its storage group) do not
+//! include `settings` (`settingsservice/setSystemSettings`) or `system.remote`
+//! (`apiadapter/audio/changeSoundOutput`). Homebrew Channel's `exec` is on `public` and runs as
+//! root, which is how the HBR installer already works ([`nj_platform::tv::root_exec`]). So:
+//! - a lease taken: [`SETTLE`] later, read the kernel log since the lease; if the eARC output
+//!   underflows (outside the second after LG's own `start earc`), LG connected without bypass, or
+//!   LG's leased connect kept mixing (the lease named another decoder than the one playing), run
+//!   `earc-reconnect.sh` once (Sound Out toggle, restored in the same run) while the lease is still
+//!   held. Nothing is toggled when LG started the output correctly.
+//! - the lease moved to the decoder LG actually gave the player ([`lease_moved`]): the same check
+//!   after [`MOVED_SETTLE`], since LG's connect may already have run for the guessed decoder.
+//! - a lease LG used, released and not taken again within [`LEAVE_GRACE`] (a seek reload re-takes
+//!   it at once): run the toggle, so LG reconnects for the unleased route, but only once the app has
+//!   left the foreground ([`app_backgrounded`]). A stop in the foreground (Back) parks it: the
+//!   toggle starts LG's eARC output on the unleased route (`irqout_init: start earc`, then
+//!   `encoderOutput MAT(6) arc_bypass 0`), and a replay's leased connect then finds it running
+//!   (`ARC START Error - ARC is already Running`), never starts it for the lease and underflows
+//!   (2026-12-05 21:48, second play of the boot: silent). Without the toggle LG leaves the output
+//!   idle after a stop and starts it for the next lease itself; an AC-3 play in the app gets LG's
+//!   own unleased connect. A new lease makes a parked toggle stale. A playback start that is
+//!   deciding on its route ([`PlayStart`]) holds that toggle back until it has decided, and waits
+//!   for a toggle already running before it reads Sound Out ([`wait_for_toggle`]).
+//! - after a reconnect toggle under the lease, one more look at the kernel log, logged only
+//!   ([`verify`]): whether LG started the output for the lease or it still underflows.
+//!
+//! Only on webOS 5 with a granted lease; one probe per lease (or per move); the script rate-limits
+//! itself per reason (20 s), does nothing unless the output is `external_arc`, and has an off switch
+//! (`/media/developer/earc_route.noreconnect`).
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The firmware this applies to (LG CX); webOS 6 starts the eARC output itself.
+const MAJOR: u32 = 5;
+/// Lease -> Load -> preroll -> first ES writes takes about 2 s; LG's underflow line repeats every 2 s.
+const SETTLE: Duration = Duration::from_secs(5);
+/// A moved lease: LG's connect follows the decoder's open within ~0.1 s (kernel log), so look soon.
+const MOVED_SETTLE: Duration = Duration::from_millis(1500);
+/// A seek or same-track reload releases and re-takes the lease within well under a second.
+const LEAVE_GRACE: Duration = Duration::from_millis(1500);
+/// How long a playback start waits for a running Sound Out toggle (one toggle takes ~2-4 s).
+const TOGGLE_WAIT: Duration = Duration::from_secs(4);
+/// How long a leave-HBR toggle waits for a playback start to decide on its lease.
+const START_HOLD: Duration = Duration::from_secs(10);
+/// After a reconnect toggle: LG's connect and `start earc` follow the return to eARC within ~0.1 s,
+/// and an output that stays starved logs its next underflow within 2 s.
+const VERIFY: Duration = Duration::from_secs(3);
+/// The script's lock directory. The app's sandbox shares root's `/tmp` (the event log
+/// `/tmp/nativejelly-events.log` is read there), so a toggle run from a root shell counts too.
+const LOCK: &str = "/tmp/earc-reconnect.lock";
+/// The root script: toggles Sound Out and restores `external_arc`.
+const SCRIPT: &str = include_str!("earc-reconnect.sh");
+/// The kernel-log lines the verdict reads, with the uptime they are measured against.
+const PROBE: &str = "cut -d' ' -f1 /proc/uptime; dmesg | grep -E 'start earc|earc: underflow|_earc_connect_output' | tail -n 120";
+
+/// Bumped on every lease change, so a worker whose lease is gone does nothing.
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+/// When the current lease was taken: a moved lease's check reads the kernel log from there.
+static LEASE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// The app holds the screen (SDL lifecycle, `app::run`): a leave toggle waits until it does not.
+static FOREGROUND: AtomicBool = AtomicBool::new(true);
+/// The generation of a leave toggle parked until the app leaves the foreground; 0 = none.
+static PENDING_LEAVE: AtomicU32 = AtomicU32::new(0);
+
+/// This app's toggle and the playback starts deciding on a route, under one lock so a leave-HBR
+/// toggle and a start cannot both pass their checks at once.
+struct Toggle {
+    running: bool,
+    starting: u32,
+}
+static TOGGLE: Mutex<Toggle> = Mutex::new(Toggle { running: false, starting: 0 });
+
+fn toggle() -> std::sync::MutexGuard<'static, Toggle> {
+    TOGGLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Job {
+    /// A lease was taken: check that LG started the eARC output for it.
+    Check,
+    /// The lease was released: reconnect LG for the unleased route unless a lease comes back.
+    Leave,
+}
+
+/// What a lease change asks for. Pure, for the tests.
+pub(crate) fn plan(taken: bool, released: bool) -> Option<Job> {
+    match (taken, released) {
+        (true, _) => Some(Job::Check),
+        (false, true) => Some(Job::Leave),
+        (false, false) => None,
+    }
+}
+
+fn applies() -> bool {
+    // Host tests and other firmware: the root script never runs.
+    !cfg!(test) && nj_platform::tv::device::info().major == MAJOR
+}
+
+/// Called by `es_carrier::set_on` after every change of the lease (outside its lock). `released`
+/// is only true for a lease LG used.
+pub(crate) fn lease_changed(taken: bool, released: bool) {
+    let Some(job) = plan(taken, released) else { return };
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let started = Instant::now();
+    if taken {
+        *LEASE_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(started);
+    }
+    if !applies() {
+        return;
+    }
+    let _ = nj_base::task::spawn_small("earc reconnect", move || match job {
+        Job::Check => check(generation, started, SETTLE, "first-play"),
+        Job::Leave => leave(generation),
+    });
+}
+
+/// Called by `es_carrier::decoder_assigned` after it moved the held lease to the decoder LG gave
+/// the player. Replaces the lease's pending check with one that looks after [`MOVED_SETTLE`]: if
+/// LG's connect already ran for the guessed decoder, it shows mixing (or an underflow), and LG is
+/// made to connect again while the corrected lease is held.
+pub(crate) fn lease_moved() {
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    if !applies() {
+        return;
+    }
+    let started = LEASE_AT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(Instant::now);
+    let _ = nj_base::task::spawn_small("earc reconnect", move || check(generation, started, MOVED_SETTLE, "lease-moved"));
+}
+
+/// Held by a playback start from before it reads Sound Out until it has decided on the lease, so
+/// a leave-HBR toggle neither runs while the start reads the output (it would read the toggle's
+/// transient `tv_speaker`) nor under a lease the start has just taken.
+pub(crate) struct PlayStart(());
+
+impl PlayStart {
+    pub(crate) fn begin() -> Self {
+        toggle().starting += 1;
+        PlayStart(())
+    }
+}
+
+impl Drop for PlayStart {
+    fn drop(&mut self) {
+        let mut t = toggle();
+        t.starting = t.starting.saturating_sub(1);
+    }
+}
+
+/// Before a playback start reads Sound Out: wait, at most [`TOGGLE_WAIT`], for a Sound Out toggle
+/// in flight (this app's, or any holder of the script's lock) to finish, since mid-toggle the output
+/// reads `tv_speaker`. Answers whether one is still running when the wait ends.
+pub(crate) fn wait_for_toggle() -> bool {
+    let busy = || toggle().running || std::path::Path::new(LOCK).exists();
+    if !busy() {
+        return false;
+    }
+    crate::player::log("earc reconnect: a Sound Out toggle is running; waiting for it before reading the output");
+    let deadline = Instant::now() + TOGGLE_WAIT;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        if !busy() {
+            return false;
+        }
+    }
+    true
+}
+
+/// A reading of `tv_speaker` while a toggle is still running is the toggle's own transient state,
+/// not the owner's choice: the script only toggles from `external_arc` and puts it back.
+pub(crate) fn transient_speaker(output: &str, toggle_running: bool) -> bool {
+    toggle_running && output == "tv_speaker"
+}
+
+fn current(generation: u32) -> bool {
+    GENERATION.load(Ordering::Acquire) == generation
+}
+
+fn check(generation: u32, started: Instant, first: Duration, reason: &str) {
+    // A slow Load (a resume over the network) may not have connected by the first look: look once
+    // more when the log shows nothing yet.
+    for attempt in 0..2 {
+        std::thread::sleep(if attempt == 0 { first } else { SETTLE });
+        if !current(generation) {
+            return; // the lease changed (seek, stop, move): its own job judges it
+        }
+        let reply = match nj_platform::tv::root_exec(PROBE) {
+            Ok(reply) => reply,
+            Err(e) => {
+                crate::player::log(&format!("earc reconnect: kernel log not readable ({e}); nothing done"));
+                return;
+            }
+        };
+        let Some((uptime, lines)) = parse_probe(&reply) else {
+            crate::player::log("earc reconnect: unreadable kernel log reply; nothing done");
+            return;
+        };
+        // The lease's moment on the kernel clock, a little early so LG's first connect line counts.
+        let t0 = uptime - started.elapsed().as_secs_f64() - 0.5;
+        match judge(&lines, t0) {
+            Verdict::Fine(NOTHING_YET) if attempt == 0 => continue,
+            Verdict::Fine(why) => crate::player::log(&format!("earc reconnect: not needed ({why})")),
+            Verdict::Reconnect(why) => {
+                if start_toggle(generation, false) {
+                    crate::player::log(&format!("earc reconnect: {why}; reconnecting LG's eARC output while leased"));
+                    let toggled = Instant::now();
+                    run(reason);
+                    verify(generation, toggled, reason);
+                }
+            }
+        }
+        return;
+    }
+}
+
+/// One more look after a reconnect toggle under the lease, logged only: did LG start its eARC
+/// output for the lease, or does it still underflow? (2026-12-05 21:48, second play of the boot:
+/// the first-play toggle ran and the play stayed silent; the saved kernel log stopped before it.)
+fn verify(generation: u32, toggled: Instant, reason: &str) {
+    std::thread::sleep(VERIFY);
+    if !current(generation) {
+        return;
+    }
+    let reply = nj_platform::tv::root_exec(PROBE).unwrap_or_default();
+    let Some((uptime, lines)) = parse_probe(&reply) else {
+        crate::player::log(&format!("earc reconnect: after the {reason} toggle: kernel log not readable"));
+        return;
+    };
+    let t0 = uptime - toggled.elapsed().as_secs_f64() - 0.5;
+    crate::player::log(&format!("earc reconnect: after the {reason} toggle: {}", after_toggle(&judge(&lines, t0))));
+}
+
+/// The app-log wording of [`verify`]'s verdict.
+pub(crate) fn after_toggle(verdict: &Verdict) -> String {
+    match verdict {
+        Verdict::Fine(why) => format!("fine ({why})"),
+        Verdict::Reconnect(why) => format!("STILL BROKEN ({why}); no further toggle"),
+    }
+}
+
+fn leave(generation: u32) {
+    std::thread::sleep(LEAVE_GRACE);
+    // A playback start deciding on its route holds the toggle back (see `PlayStart`).
+    let deadline = Instant::now() + START_HOLD;
+    while toggle().starting > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if parks(generation) {
+        crate::player::log("earc reconnect: HBR lease released in the foreground; the Sound Out toggle waits until the app leaves the foreground");
+        return;
+    }
+    leave_toggle(generation);
+}
+
+fn leave_toggle(generation: u32) {
+    if !start_toggle(generation, true) {
+        return; // a reload took the lease again (still HBR), or a start is still deciding
+    }
+    crate::player::log("earc reconnect: HBR lease released; reconnecting LG's eARC output for the unleased route");
+    run("leave-hbr");
+}
+
+/// Park the leave toggle of `generation` while the app holds the screen. `false` when the app is in
+/// the background, or left the foreground while parking and this call took the toggle back: the
+/// caller toggles now. Whoever takes [`PENDING_LEAVE`] (this or [`app_backgrounded`]) toggles.
+fn parks(generation: u32) -> bool {
+    park(&FOREGROUND, &PENDING_LEAVE, generation)
+}
+
+fn park(foreground: &AtomicBool, pending: &AtomicU32, generation: u32) -> bool {
+    if !foreground.load(Ordering::Acquire) {
+        return false;
+    }
+    pending.store(generation, Ordering::Release);
+    foreground.load(Ordering::Acquire)
+        || pending.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire).is_err()
+}
+
+/// The background edge's half of [`park`]: the parked leave toggle's generation, if any.
+fn take_parked(foreground: &AtomicBool, pending: &AtomicU32) -> Option<u32> {
+    foreground.store(false, Ordering::Release);
+    Some(pending.swap(0, Ordering::AcqRel)).filter(|&g| g != 0)
+}
+
+/// The app lost the screen (SDL will/did enter background, or quit): run a leave toggle that a stop
+/// in the foreground parked, unless a lease taken since made it stale ([`start_toggle`]).
+pub(crate) fn app_backgrounded() {
+    let Some(generation) = take_parked(&FOREGROUND, &PENDING_LEAVE) else { return };
+    if !applies() {
+        return;
+    }
+    let _ = nj_base::task::spawn_small("earc reconnect", move || leave_toggle(generation));
+}
+
+/// The app has the screen again (SDL will/did enter foreground).
+pub(crate) fn app_foregrounded() {
+    FOREGROUND.store(true, Ordering::Release);
+}
+
+/// Claim the toggle for the job of `generation`: only while that lease state is still current and,
+/// for a leave, no lease is held and no playback start is deciding.
+fn start_toggle(generation: u32, leaving: bool) -> bool {
+    let mut t = toggle();
+    if !current(generation) || (leaving && (t.starting > 0 || crate::player::es_carrier::lease_held())) {
+        return false;
+    }
+    t.running = true;
+    true
+}
+
+fn run(reason: &str) {
+    let command = format!("NJ_REASON={reason}\n{SCRIPT}");
+    let result = nj_platform::tv::root_exec(&command);
+    toggle().running = false;
+    match result {
+        Ok(out) => crate::player::log(&format!("earc reconnect: {}", out.trim())),
+        Err(e) => crate::player::log(&format!("earc reconnect: root exec failed ({e})")),
+    }
+}
+
+/// The probe's answer: the uptime line, then the kernel-log lines.
+pub(crate) fn parse_probe(reply: &str) -> Option<(f64, Vec<&str>)> {
+    let mut lines = reply.lines();
+    let uptime = lines.next()?.trim().parse::<f64>().ok()?;
+    Some((uptime, lines.collect()))
+}
+
+/// [`judge`]'s answer when the log shows neither a problem nor LG's own start.
+const NOTHING_YET: &str = "no underflow and no mixing connect";
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Verdict {
+    Fine(&'static str),
+    Reconnect(&'static str),
+}
+
+/// The kernel timestamp of a dmesg line (`[  62.931234] ...`, optionally after `<6>`).
+fn stamp(line: &str) -> Option<f64> {
+    let open = line.find('[')?;
+    let close = open + line[open..].find(']')?;
+    line[open + 1..close].trim().parse().ok()
+}
+
+/// Did LG start the eARC output for the lease taken at kernel time `t0`? Reads only lines at or
+/// after `t0`. An underflow in the second after LG's own `start earc` is its summary of the
+/// pre-start gap, not a starved output.
+pub(crate) fn judge(lines: &[&str], t0: f64) -> Verdict {
+    let mut last_start: Option<f64> = None;
+    let mut underflows = Vec::new();
+    let mut last_connect: Option<&str> = None;
+    for line in lines {
+        let Some(ts) = stamp(line) else { continue };
+        if ts < t0 {
+            continue;
+        }
+        if line.contains("start earc") {
+            last_start = Some(ts);
+        } else if line.contains("earc: underflow") {
+            underflows.push(ts);
+        } else if line.contains("_earc_connect_output") {
+            last_connect = Some(line);
+        }
+    }
+    if underflows.iter().any(|&u| last_start.is_none_or(|s| u > s + 1.0)) {
+        return Verdict::Reconnect("the eARC output underflows");
+    }
+    if last_connect.is_some_and(|l| l.contains("arc_bypass 0")) {
+        return Verdict::Reconnect("LG connected eARC without bypass (mixing)");
+    }
+    // A leased connect (bypass forced) that still carries LG's mixing flag: the module clears that
+    // flag only when the lease names LG's main decoder, so the lease named the other one when LG
+    // connected (decoder 0 playing, lease on 1: underflow or plain silence, never `mixing 0`).
+    if last_connect.is_some_and(|l| l.contains("arc_bypass 1") && l.contains("mixing 1 ")) {
+        return Verdict::Reconnect("LG's leased eARC connect kept mixing (lease on another decoder)");
+    }
+    if last_start.is_some() {
+        Verdict::Fine("LG started the eARC output")
+    } else {
+        Verdict::Fine(NOTHING_YET)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{judge, parse_probe, plan, Job, Verdict};
+
+    // Lines from the CX's dmesg (earc-cx-port/daily/DIAG-first-play.md, tv-run/live-dmesg.log).
+    const SILENT_FIRST: &[&str] = &[
+        "[   62.931000] audio        INF (01780:01780) AUDIO_SetIecOutEncodedType 1757: output(3) EncodedType(6) .",
+        "[   62.932000] audio        INF (03150:03808) MIXED_IP_AUDIO_SetEarcChannel 2512: eARC channel : (ch)8, acmod :2",
+        "[   63.100000] aud_imc      NOT (01478:01478) aud1     1238:   51.9]   irq_out 0x604ab568 NOT   do_underflow. 344: (ignored: 0)      earc: underflow..",
+        "[   65.100000] aud_imc      NOT (01478:01478) aud1     1238:   53.9]   irq_out 0x604ab568 NOT   do_underflow. 344: (ignored: 46)      earc: underflow..",
+    ];
+    const PASSING: &[&str] = &[
+        "<6>[38520.260000] audio        INF (01780:01780) AUDIO_SetIecOutEncodedType 1757: output(3) EncodedType(6) .",
+        "<6>[38520.261000] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+        "<6>[38520.262000] aud_imc      NOT (01478:01478) aud1  1238:  38509.1]  irq_out 0x604b75b0 NOT  irqout_init. 800: start earc",
+        "<6>[38520.263000] aud_imc      NOT (01478:01478) aud1  1238:  38509.1]  irq_out 0x604b75b0 NOT  do_underflow. 344: (ignored: 48)      earc: underflow..",
+        "<6>[38520.270000] aud_imc      NOT (01478:01478) aud1  1238:  38509.1]  irq_out 0x604b75b0 NOT  irqout_init. 800: start earc",
+    ];
+    const MIXING: &[&str] = &[
+        "[  460.620847] alsa_sndout  NOT (01780:01780) _earc_connect_output     2710: done. should_connect 0 codec 2 earc_codec_type 1 mixing 1 encoderOutput NONE(0) arc_bypass 0",
+        "[  460.643723] aud_imc      NOT (04756:04756) aud1     1238:  449.423077]   irq_out 0x604b75b0 NOT   irqout_init. 800: start earc",
+    ];
+
+    #[test]
+    fn the_silent_first_play_signature_asks_for_a_reconnect() {
+        assert_eq!(judge(SILENT_FIRST, 62.5), Verdict::Reconnect("the eARC output underflows"));
+    }
+
+    #[test]
+    fn a_started_output_with_its_summary_underflow_is_left_alone() {
+        assert_eq!(judge(PASSING, 38519.8), Verdict::Fine("LG started the eARC output"));
+    }
+
+    #[test]
+    fn an_underflow_that_goes_on_after_start_earc_still_counts() {
+        let mut lines = PASSING.to_vec();
+        lines.push("<6>[38523.000000] irq_out 0x604b75b0 NOT do_underflow. 344: (ignored: 900) earc: underflow..");
+        assert_eq!(judge(&lines, 38519.8), Verdict::Reconnect("the eARC output underflows"));
+    }
+
+    #[test]
+    fn lg_mixing_instead_of_bypassing_asks_for_a_reconnect() {
+        assert_eq!(judge(MIXING, 460.0), Verdict::Reconnect("LG connected eARC without bypass (mixing)"));
+    }
+
+    #[test]
+    fn lines_from_before_the_lease_are_ignored() {
+        assert_eq!(judge(SILENT_FIRST, 70.0), Verdict::Fine("no underflow and no mixing connect"));
+        assert_eq!(judge(MIXING, 461.0), Verdict::Fine("no underflow and no mixing connect"));
+        assert_eq!(judge(&["no stamp: earc: underflow", "[garbage] earc: underflow"], 0.0), Verdict::Fine("no underflow and no mixing connect"));
+    }
+
+    #[test]
+    fn the_probe_reply_is_uptime_then_log_lines() {
+        let (up, lines) = parse_probe("123.45\n[ 1.0] a\n[ 2.0] b\n").unwrap();
+        assert_eq!((up, lines.len()), (123.45, 2));
+        assert!(parse_probe("").is_none());
+        assert!(parse_probe("Homebrew Channel: Denied\n").is_none());
+    }
+
+    #[test]
+    fn a_taken_lease_is_checked_and_a_released_one_reconnects() {
+        assert_eq!(plan(true, false), Some(Job::Check));
+        assert_eq!(plan(true, true), Some(Job::Check), "a reload that re-takes the lease is HBR again");
+        assert_eq!(plan(false, true), Some(Job::Leave));
+        assert_eq!(plan(false, false), None, "no lease before or after: nothing to do");
+    }
+
+    /// Tonight's silent plays (2026-12-05 21:08 and 21:15, ADEC 0 with the lease on index 1): LG's
+    /// leased connect forced bypass but kept mixing, and the 21:15 one never logged an underflow.
+    const LEASE_ON_THE_OTHER_DECODER: &[&str] = &[
+        "[  171.849127] aud_master   ERR (01780:01780) _AUDIO_ConnectOutput_CheckParams  395: index(1) is not main index(0) nor defualt PCM index(15)",
+        "[  171.849137] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 1 encoderOutput BYPASS(5) arc_bypass 1",
+        "[  171.870693] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 1 encoderOutput BYPASS(5) arc_bypass 1",
+    ];
+
+    #[test]
+    fn a_leased_connect_that_kept_mixing_asks_for_a_reconnect() {
+        assert_eq!(
+            judge(LEASE_ON_THE_OTHER_DECODER, 171.0),
+            Verdict::Reconnect("LG's leased eARC connect kept mixing (lease on another decoder)")
+        );
+        // After the move and the toggle LG connects for the right decoder: mixing 0, left alone.
+        let mut lines = LEASE_ON_THE_OTHER_DECODER.to_vec();
+        lines.push("[  173.900000] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1");
+        lines.push("[  173.901000] aud_imc      NOT (01478:01478) aud1  1238:  162.7]  irq_out 0x604b75b0 NOT  irqout_init. 800: start earc");
+        assert_eq!(judge(&lines, 171.0), Verdict::Fine("LG started the eARC output"));
+        // The pre-lease connect of an earlier play does not count.
+        assert_eq!(judge(LEASE_ON_THE_OTHER_DECODER, 172.0), Verdict::Fine("no underflow and no mixing connect"));
+    }
+
+    /// Process-global toggle state; the tests that touch it take this lock.
+    static TOGGLE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_playback_start_holds_the_leave_toggle_back() {
+        let _g = TOGGLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = super::GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        let start = super::PlayStart::begin();
+        assert!(!super::start_toggle(generation, true), "a start is reading Sound Out / taking its lease");
+        assert!(super::start_toggle(generation, false), "a leased check is not held back");
+        super::toggle().running = false;
+        drop(start);
+        assert!(super::start_toggle(generation, true), "the start decided without a lease: leave");
+        super::toggle().running = false;
+        assert!(!super::start_toggle(generation.wrapping_sub(1), true), "a job for an older lease state");
+    }
+
+    #[test]
+    fn a_start_waits_for_a_running_toggle_and_reads_its_speaker_as_transient() {
+        let _g = TOGGLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!super::wait_for_toggle(), "nothing running: no wait");
+        super::toggle().running = true;
+        let t = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            super::toggle().running = false;
+        });
+        let started = std::time::Instant::now();
+        assert!(!super::wait_for_toggle(), "the toggle finished within the wait");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+        t.join().unwrap();
+        assert!(super::transient_speaker("tv_speaker", true));
+        assert!(!super::transient_speaker("tv_speaker", false), "the owner's own choice");
+        assert!(!super::transient_speaker("external_arc", true));
+    }
+
+    /// 2026-12-05, 0.12.92, one boot (tv-run-092.log). Back at 373.06 ended the first play's lease;
+    /// the app's leave-HBR toggle turned eARC off and on and LG started its output on the unleased
+    /// route (`start earc` 378.48, `MAT(6) arc_bypass 0` 378.65). The replay's lease (Load 391.88,
+    /// decoder 0, lease index 0, mixing cleared) connected with bypass but found the output running:
+    /// no `start earc`, underflow, silence.
+    const REPLAY_AFTER_LEAVE_TOGGLE: &[&str] = &[
+        "<6>[  377.437640] audio        INF (01780:01780) MIXED_IP_AUDIO_SetEarcOnOff 1979: eARC On/Off : 0",
+        "<6>[  378.482192] aud_imc      NOT (01478:01478) aud1                     1238:  367.261444]          irq_out 0x604b75b0 NOT                  irqout_init. 800: start earc",
+        "<6>[  378.654097] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 1 encoderOutput MAT(6) arc_bypass 0",
+        "<6>[  391.884846] media_event  NOT (07698:08586) gst_lx_adec_set_property 3293: <lxaudiodec> Set audio index(resource-info) to 0",
+        "<6>[  392.288253] aud_imc      NOT (01478:01478) aud1                     1238:  381.067388]          mod_arc 0x604b75b0 ERR                _ArcCmd_Start. 417: ARC START Error - ARC is already Running. 2",
+        "<6>[  392.288614] aud_imc      NOT (01478:01478) aud1                     1238:  381.067855]          irq_out 0x604ab568 NOT                 do_underflow. 344: (ignored: 41)      earc: underflow..",
+        "<6>[  392.303735] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 1 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+        "<6>[  392.317865] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+        "<6>[  392.356744] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+    ];
+
+    #[test]
+    fn the_replay_after_the_leave_toggle_is_starved_and_the_unleased_start_does_not_count() {
+        assert_eq!(judge(REPLAY_AFTER_LEAVE_TOGGLE, 391.38), Verdict::Reconnect("the eARC output underflows"));
+        // Even read from before the leave toggle, LG's `start earc` for the unleased route is 14 s
+        // before the leased underflow: it is not a start for this lease.
+        assert_eq!(judge(REPLAY_AFTER_LEAVE_TOGGLE, 377.0), Verdict::Reconnect("the eARC output underflows"));
+    }
+
+    /// The same boot's first play: lease moved to decoder 0 before LG's connect (mixing 0), output
+    /// already running from boot (underflow 333.51, no `start earc`), then the lease-moved toggle
+    /// (TV speaker 339.11, back 341.35): `start earc` 341.39 and sound.
+    const FIRST_PLAY_AND_ITS_TOGGLE: &[&str] = &[
+        "<6>[  333.509696] aud_imc      NOT (01478:01478) aud1                     1238:  322.288911]          irq_out 0x604ab568 NOT                 do_underflow. 344: (ignored:  0)      earc: underflow..",
+        "<6>[  333.563569] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+        "<6>[  341.349536] aud_imc      NOT (01478:01478) aud1                     1238:  330.128777]          irq_out 0x604ab568 NOT                 do_underflow. 344: (ignored:409)      earc: underflow..",
+        "<6>[  341.383669] alsa_sndout  NOT (01780:01780) _earc_connect_output     2715: done. should_connect 1 earc_codec_type 7 mixing 0 encoderOutput BYPASS(5) arc_bypass 1",
+        "<6>[  341.387804] aud_imc      NOT (01478:01478) aud1                     1238:  330.167088]          irq_out 0x604b75b0 NOT                  irqout_init. 800: start earc",
+    ];
+
+    #[test]
+    fn the_after_toggle_look_tells_a_started_output_from_a_starved_one() {
+        // The lease-moved check at ~334.8 saw the first two lines only.
+        assert_eq!(judge(&FIRST_PLAY_AND_ITS_TOGGLE[..2], 332.9), Verdict::Reconnect("the eARC output underflows"));
+        // After the toggle (started ~339.0): LG's leased start, the underflow summary before it ignored.
+        let after = super::after_toggle(&judge(FIRST_PLAY_AND_ITS_TOGGLE, 338.5));
+        assert_eq!(after, "fine (LG started the eARC output)");
+        assert_eq!(
+            super::after_toggle(&judge(REPLAY_AFTER_LEAVE_TOGGLE, 391.38)),
+            "STILL BROKEN (the eARC output underflows); no further toggle"
+        );
+    }
+
+    #[test]
+    fn a_stop_in_the_foreground_parks_the_leave_toggle_until_the_app_leaves() {
+        use std::sync::atomic::{AtomicBool, AtomicU32};
+        let (foreground, pending) = (AtomicBool::new(true), AtomicU32::new(0));
+        // Back at 373.06 with the app in front: parked, so the replay at 391.88 finds LG's eARC
+        // output idle instead of started on the unleased route.
+        assert!(super::park(&foreground, &pending, 7));
+        // Home later: the background edge takes it (and only once).
+        assert_eq!(super::take_parked(&foreground, &pending), Some(7));
+        assert_eq!(super::take_parked(&foreground, &pending), None);
+    }
+
+    #[test]
+    fn a_lease_that_ends_in_the_background_toggles_at_once() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let (foreground, pending) = (AtomicBool::new(true), AtomicU32::new(0));
+        // Home mid-play (21:48:58): the background edge comes first with nothing parked, then the
+        // suspend releases the lease and its leave job must toggle now (HBO Max is next).
+        assert_eq!(super::take_parked(&foreground, &pending), None);
+        assert!(!super::park(&foreground, &pending, 8));
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_replay_makes_a_parked_leave_toggle_stale() {
+        let _g = TOGGLE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        super::lease_changed(true, false); // first play
+        super::lease_changed(false, true); // Back: a lease LG used ended
+        let parked = super::GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        super::lease_changed(true, false); // the replay's lease
+        assert!(!super::start_toggle(parked, true), "Home after the replay must not toggle under its lease");
+    }
+
+    #[test]
+    fn the_root_script_keeps_its_guards() {
+        let s = super::SCRIPT;
+        for guard in [
+            "/media/developer/earc_route.noreconnect",
+            "[ \"$cur\" = external_arc ]",
+            "/tmp/earc-reconnect.lock",
+            "-ge 20",
+            "/tmp/earc-reconnect.last-$why",
+            "until to external_arc",
+        ] {
+            assert!(s.contains(guard), "earc-reconnect.sh lost {guard:?}");
+        }
+    }
+}
