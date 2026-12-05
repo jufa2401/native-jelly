@@ -1730,6 +1730,14 @@ fn start_bufferfeed_inner(
                 log(&format!("start_bufferfeed: DTS-HD over the DD+ pass-through carrier ({})", if hbr { "HBR" } else { "192 kHz" }));
             }
             let ac = if carrier || truehd { "AC3 PLUS" } else if dts_iec { "PCM" } else { ac };
+            // cx-webos5-probe (developer builds only): trace LG's ioctls for this playback, and arm
+            // the ES-write hook with an empty queue for a plain DD+ title (nothing is swapped).
+            if cfg!(feature = "devtriggers") {
+                crate::player::es_carrier::trace_start();
+                if ac == "AC3 PLUS" && !carrier && !truehd && crate::player::es_carrier::available() {
+                    crate::player::es_carrier::probe_on();
+                }
+            }
             SHARED.dg_load_a.store(diagnostic, Ordering::Relaxed);
             audio_declared = ac;
             // The sink envelope — `adaptiveStreaming`'s maxWidth/maxHeight/maxFrameRate — used
@@ -2313,6 +2321,7 @@ pub(crate) fn suspend_bufferfeed_if_attempt(
 fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter, for_reload: bool) {
     // Lossless audio: release the earc_route lease and stop swapping as soon as playback ends, so the
     // HBR hooks never outlive the title (a reload re-arms them in start_bufferfeed).
+    crate::player::es_carrier::trace_stop();
     crate::player::es_carrier::set_on(false);
     // A start still queued behind the previous object's `Unload` is the playback this stop ends.
     // Always sent: the machine owns whether anything is queued (a no-op otherwise), and no copy of

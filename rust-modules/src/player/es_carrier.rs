@@ -68,6 +68,8 @@ static RETRIED: AtomicU32 = AtomicU32::new(0);
 /// reads back exactly the block it passed. Writes come from one liblxa thread.
 static ORIGINAL: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 static CORE_ONLY: AtomicU32 = AtomicU32::new(0);
+/// ES writes the renderer refused (`ret < 0`).
+static WRITE_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 /// The DD+ route never reached LG's ES renderer in this app run (see [`silent_route`]): the
 /// carrier stays off until the app restarts, and DTS/TrueHD use the PCM core and the AC-3 converter.
@@ -90,7 +92,71 @@ pub(crate) fn carrier_firmware() -> bool {
 }
 
 fn firmware_measured(major: u32) -> bool {
-    major == MEASURED_MAJOR
+    // cx-webos5-probe: a developer build (devtriggers) also arms on webOS 5 (LG CX, 2020), which
+    // still has liblxa + libkadaptor and /dev/lg/aren0 in process, to measure its ES write.
+    major == MEASURED_MAJOR || (cfg!(feature = "devtriggers") && major == 5)
+}
+
+/// The trace file's fd for `src/es_swap.c`'s ioctl trace, or -1 (off).
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static nj_es_trace_fd: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(target_arch = "arm")]
+extern "C" {
+    fn nj_es_trace_dump();
+}
+
+/// The open trace file `src/es_swap.c` writes into (kept so the fd stays valid until stop).
+static TRACE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// cx-webos5-probe (devtriggers builds only): log every ioctl LG's libraries make through the
+/// exported symbol into `<runtime dir>/es-trace.log` for this playback.
+pub(crate) fn trace_start() {
+    if !cfg!(feature = "devtriggers") {
+        return;
+    }
+    use std::os::fd::AsRawFd as _;
+    let path = nj_base::paths::runtime_dir().join("es-trace.log");
+    let Ok(mut slot) = TRACE.lock() else { return };
+    if slot.is_some() {
+        return;
+    }
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => {
+            // The file stays open in TRACE until trace_stop.
+            nj_es_trace_fd.store(f.as_raw_fd(), Ordering::Release);
+            *slot = Some(f);
+            crate::player::log(&format!("es_carrier: ioctl trace on ({})", path.display()));
+        }
+        Err(e) => crate::player::log(&format!("es_carrier: ioctl trace failed to open ({e})")),
+    }
+}
+
+/// Write the per-request totals and stop tracing.
+pub(crate) fn trace_stop() {
+    let Ok(mut slot) = TRACE.lock() else { return };
+    if slot.is_none() {
+        return;
+    }
+    // SAFETY: the C dump only takes its own lock and writes to the still-open fd.
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        nj_es_trace_dump();
+    }
+    nj_es_trace_fd.store(-1, Ordering::Release);
+    *slot = None;
+    crate::player::log("es_carrier: ioctl trace off");
+}
+
+/// cx-webos5-probe: arm the hook for a plain DD+ title with nothing queued, no HBR lease and no
+/// TrueHD, so every ES write LG makes is counted (MISSED / other sizes / retried) and passes
+/// through unchanged. Proves the interception without changing a byte the receiver gets.
+pub(crate) fn probe_on() {
+    set_on(false);
+    ON.store(true, Ordering::Release);
+    nj_es_armed.store(1, Ordering::Release);
+    crate::player::log("es_carrier: probe armed (DD+ title, empty queue: LG's bursts pass through)");
 }
 
 /// Is the carrier on for the playback being started?
@@ -145,8 +211,19 @@ fn lease_node_matches() -> std::io::Result<()> {
 /// if the lease cannot be taken, stays on the 192 kHz stereo carrier. Returns whether HBR is on.
 pub(crate) fn set_on(on: bool) -> bool {
     use std::io::Write as _;
+    if ON.load(Ordering::Acquire) {
+        crate::player::log(&format!(
+            "es_carrier: off after swapped {}, missed {}, retried {}, other sizes {}, dropped {}, write errors {}",
+            SWAPPED.load(Ordering::Relaxed),
+            MISSED.load(Ordering::Relaxed),
+            RETRIED.load(Ordering::Relaxed),
+            OTHER.load(Ordering::Relaxed),
+            DROPPED.load(Ordering::Relaxed),
+            WRITE_ERRORS.load(Ordering::Relaxed)
+        ));
+    }
     clear();
-    for c in [&SWAPPED, &MISSED, &OTHER, &CORE_ONLY, &DROPPED, &RETRIED] {
+    for c in [&SWAPPED, &MISSED, &OTHER, &CORE_ONLY, &DROPPED, &RETRIED, &WRITE_ERRORS] {
         LAST_FAILED.store(false, Ordering::Relaxed);
         c.store(0, Ordering::Relaxed);
     }
@@ -307,6 +384,7 @@ fn done_counts(w: *const u32, ret: i32) {
     static SEEN: AtomicU32 = AtomicU32::new(0);
     if ret < 0 {
         LAST_FAILED.store(true, Ordering::Release);
+        WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
     }
     // SAFETY: the same 40-byte argument the C side passed to `nj_es_swap`.
     let size = unsafe { *w.add(2) } as usize;
@@ -567,9 +645,11 @@ mod tests {
     #[test]
     fn the_carrier_runs_only_on_the_firmware_its_write_was_measured_on() {
         assert!(super::firmware_measured(6), "LG C1, webOS 6: the measured ES-renderer write");
-        for major in [0, 3, 4, 5, 7, 10, 25] {
+        for major in [0, 3, 4, 7, 10, 25] {
             assert!(!super::firmware_measured(major), "webOS {major}: never arm the ioctl hook");
         }
+        // cx-webos5-probe: webOS 5 arms only in a developer (devtriggers) build.
+        assert_eq!(super::firmware_measured(5), cfg!(feature = "devtriggers"));
     }
 
     /// The carrier is process-global state (one LG ES renderer per process); tests that touch it
