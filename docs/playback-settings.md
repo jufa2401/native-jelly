@@ -125,14 +125,17 @@ TrueHD 5.1 as MAT at 8 channels x 192 kHz, every channel of a channel-ID clip in
 lease by itself: the first HBR play after the module came up can start no eARC output at all
 (`earc: underflow` in the kernel log), LG can be left mixing to PCM after a reboot (`encoderOutput
 NONE(0) arc_bypass 0`), and after a switch from the TrueHD track to the AC-3 one it can keep the
-leased 8-channel link. On webOS 5 only, `player/earc_reconnect.rs` therefore reads the kernel log 5 s
-after a lease is taken and, only when it shows that underflow, that mixing connect, or a leased
-connect that kept LG's mixing flag, runs `earc-reconnect.sh` as root through Homebrew Channel (Sound
-Out → TV speaker → HDMI eARC, restored in the same run; the app's own LS2 groups don't allow the
-settings call), then looks once more 6 s later and logs whether LG started the output. After a seek (a lease taken
-again within 1.5 s of the last one ending, with LG's output still running) a single underflow is the
-reload's own gap, so the check looks at 8 s and again 5 s later and toggles only when the underflow
-repeats. The same
+leased 8-channel link. On webOS 5 only, `player/earc_reconnect.rs` therefore polls the kernel log
+from 1 s after a lease is taken and, when LG's leased connect (`_earc_connect_output ... BYPASS(5)
+arc_bypass 1`) gets no `irqout_init: start earc` at or after it, when LG connected with mixing, or
+when a leased connect kept LG's mixing flag, runs `earc-reconnect.sh` as root through Homebrew
+Channel (Sound Out → TV speaker → HDMI eARC, restored in the same run; the app's own LS2 groups
+don't allow the settings call), then looks once more 1.5 s later and logs whether LG started the
+output and whether its last connect took the leased bypass; if it did not, the app writes its lease
+again (and without the module toggles once more). `ARC START Error - ARC is already Running` and
+`earc: underflow` lines are not evidence: LG prints them around every connect, the ones that sound
+too. After a seek (a lease taken again within 1.5 s of the last one ending) whose lease LG had
+started, the reload's connect without a start is left alone. The same
 script runs when a lease LG used ends and no new one follows within 1.5 s: at once when the app is
 in the background or the next Load is not HBR (an audio-track switch from TrueHD to AC-3, another
 title), but after a stop in the foreground (Back) only once the app leaves the foreground (Home,
@@ -141,16 +144,15 @@ pending toggle to a detached root shell that runs it 2 s later, when no lease is
 output, and holds a pending one back until it has decided on its lease. It does nothing unless the
 output is `external_arc`, at most once per 20 s for each of those reasons, and never when
 `/media/developer/earc_route.noreconnect` exists. If LG had already connected for the guessed
-decoder when the lease moved to the decoder LG named, the check runs 1.5 s after the move.
+decoder when the lease moved to the decoder LG named, a new check runs from the move on.
 
 With an earc_route module that restarts LG's eARC output itself (`arc_restart=1` in
-`/sys/module/earc_route/parameters`, read on every lease) the first-play and lease-moved toggles are
-only a fallback: the module turns LG's eARC off and on once per lease taken or moved, and the app looks
-5 s after the lease (or the move) and toggles Sound Out only if the output is still starved then.
-`echo 0 > /sys/module/earc_route/parameters/arc_restart` brings the old behaviour back at once. Once LG
-has started the output after the lease, a single underflow is a gap (a seek); only underflows that
-repeat at least 1.5 s apart after LG's last start (or its bypass connect after it) count as starved,
-and the look after a toggle spans 6 s, so a toggle that worked is no longer logged as `STILL BROKEN`.
+`/sys/module/earc_route/parameters`, which the probe reads as root on every look) the first-play and
+lease-moved toggles are only a fallback: the module closes and reopens LG's eARC output under the
+lease ~0.5 s after LG's last leased connect (the eARC leg of LG's own Sound Out switch, no TV-speaker
+blip), and the app toggles Sound Out only when LG's leased connect still has no `start earc` 2.4 s
+after it, so at most ~3 s into a silent start. `echo 0 > /sys/module/earc_route/parameters/arc_restart`
+brings the old behaviour back at once.
 
 ## Jellyfin user preferences
 

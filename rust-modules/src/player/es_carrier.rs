@@ -314,6 +314,25 @@ pub(crate) fn lease_held() -> bool {
     LEASE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// The value the held lease was written with (renderer index + 1, as the module's `lease`
+/// parameter shows it), or None when no lease is held.
+pub(crate) fn leased_value() -> Option<u32> {
+    let lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
+    lease.as_ref().map(|_| LEASED_INDEX.load(Ordering::Acquire).min(MAX_INDEX) + 1)
+}
+
+/// Write the held lease's value again (after a Sound Out toggle whose connect missed the leased
+/// bypass): earc_route takes the lease back if it had been lost, and its arc_restart then
+/// reconnects LG under it. The renderer index, or None when no lease is held or the write failed.
+pub(crate) fn reassert_lease() -> Option<u32> {
+    use std::io::Write as _;
+    let mut lease = LEASE.lock().unwrap_or_else(|e| e.into_inner());
+    let index = LEASED_INDEX.load(Ordering::Acquire);
+    let file = lease.as_mut()?;
+    file.write_all(lease_value(index).as_bytes()).ok()?;
+    Some(index.min(MAX_INDEX))
+}
+
 /// Start or stop swapping LG's ES writes; both clear the queue and the counters. With HBR
 /// requested, takes the earc_route lease BEFORE the Load (LG configures eARC when it connects);
 /// if the lease cannot be taken, stays on the 192 kHz stereo carrier, except on webOS 5, where the
