@@ -129,7 +129,7 @@ leased 8-channel link. On webOS 5 only, `player/earc_reconnect.rs` therefore rea
 after a lease is taken and, only when it shows that underflow, that mixing connect, or a leased
 connect that kept LG's mixing flag, runs `earc-reconnect.sh` as root through Homebrew Channel (Sound
 Out → TV speaker → HDMI eARC, restored in the same run; the app's own LS2 groups don't allow the
-settings call), then looks once more 3 s later and logs whether LG started the output. After a seek (a lease taken
+settings call), then looks once more 6 s later and logs whether LG started the output. After a seek (a lease taken
 again within 1.5 s of the last one ending, with LG's output still running) a single underflow is the
 reload's own gap, so the check looks at 8 s and again 5 s later and toggles only when the underflow
 repeats. The same
@@ -142,6 +142,15 @@ output, and holds a pending one back until it has decided on its lease. It does 
 output is `external_arc`, at most once per 20 s for each of those reasons, and never when
 `/media/developer/earc_route.noreconnect` exists. If LG had already connected for the guessed
 decoder when the lease moved to the decoder LG named, the check runs 1.5 s after the move.
+
+With an earc_route module that restarts LG's eARC output itself (`arc_restart=1` in
+`/sys/module/earc_route/parameters`, read on every lease) the first-play and lease-moved toggles are
+only a fallback: the module turns LG's eARC off and on once per lease taken or moved, and the app looks
+5 s after the lease (or the move) and toggles Sound Out only if the output is still starved then.
+`echo 0 > /sys/module/earc_route/parameters/arc_restart` brings the old behaviour back at once. Once LG
+has started the output after the lease, a single underflow is a gap (a seek); only underflows that
+repeat at least 1.5 s apart after LG's last start (or its bypass connect after it) count as starved,
+and the look after a toggle spans 6 s, so a toggle that worked is no longer logged as `STILL BROKEN`.
 
 ## Jellyfin user preferences
 
