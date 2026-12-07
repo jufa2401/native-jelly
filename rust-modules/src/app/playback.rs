@@ -598,6 +598,33 @@ pub(crate) fn player_requests(
             PlayerReq::CommitSeek(ns) => commit_seek(ns, repause_at),
             PlayerReq::More(action) => apply_more_action(ps, pa, bridge, action),
             PlayerReq::CommitTrack(commit) => commit_track(ps, commit),
+            PlayerReq::UseDownloadedSubtitle { target, stream_id } => {
+                if !pages.nav.top_page().is_some_and(|page| page.arg == AppArg::Player) {
+                    continue;
+                }
+                if let Some(commit) = bridge.metadata_view().playing().and_then(|playing| {
+                    crate::appkit::track_menu::downloaded_subtitle_commit(playing, &target, stream_id, crate::route::is_transcoding(ps))
+                }) {
+                    // Jellyfin can reuse an older sidecar's stream index and URL for the
+                    // new file. Selecting a verified download must fetch its current cues.
+                    crate::player::sidecar::reset();
+                    commit_track(ps, commit);
+                    close_player_overlays(pages);
+                }
+            }
+            PlayerReq::SubtitleDownloads { target, anchor } => {
+                use nj_machine::machine::{MachineId, NavOp};
+                let Some(page) = pages.nav.top_page().filter(|e| e.arg == AppArg::Player) else { continue };
+                let Some(host) = page.inst.as_ref().map(|i| i.id) else { continue };
+                if !bridge.metadata_view().playing().is_some_and(|p| p.sid == target.sid && p.rk == target.rk && p.part == target.part) {
+                    continue;
+                }
+                let arg = crate::screens::track_choice::TrackChoiceArg {
+                    host, sid: target.sid, rk: target.rk, anchor, playing_part: Some(target.part),
+                };
+                pages.nav.next_style = crate::ui::containers::modal::Style::PlayerPanel { survives_failure: false };
+                pages.request(MachineId::Nav, NavOp::Present(AppArg::TrackChoice(arg)));
+            }
             PlayerReq::ArmInfoPress => {
                 press.begin_ctl(now);
                 *ok_armed = true;

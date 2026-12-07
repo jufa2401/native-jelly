@@ -35,6 +35,7 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
         AppArg::Content(ContentArg::Person { .. } | ContentArg::Filmography { .. }) => "person",
         AppArg::Content(ContentArg::Collection(_)) => "collection",
         AppArg::Search => "search",
+        AppArg::Playlists { item: None, .. } => crate::screens::playlists::NAME,
         AppArg::Player => "player",
         AppArg::Home => "home",
         // Not pages: a surface's word is ` overlay=`, and none of these reaches the page stack's
@@ -48,6 +49,7 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
         | AppArg::ItemMenu(_)
         | AppArg::PlayerOverlay(_)
         | AppArg::AltSources(_)
+        | AppArg::Playlists { item: Some(_), .. }
         | AppArg::Versions(_)
         | AppArg::TrackChoice(_)
         | AppArg::TracksPanel(_)
@@ -69,7 +71,7 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
 /// holds one and asks about it. Its two readers are this module's word derivation and
 /// `app::bridge`'s argument tests, which used to keep a second copy of the same list.
 #[cfg(test)]
-pub(crate) fn every_route() -> [AppArg; 10] {
+pub(crate) fn every_route() -> [AppArg; 11] {
     use crate::screens::registry::ContentArg;
     let sid = crate::catalog::ServerId::UNSET;
     [
@@ -84,6 +86,7 @@ pub(crate) fn every_route() -> [AppArg; 10] {
         }),
         AppArg::Content(ContentArg::Collection(crate::catalog::collections::CollectionRef::by_tag(sid, 0, 1, ""))),
         AppArg::Search,
+        AppArg::Playlists { sid, item: None },
         AppArg::Player,
     ]
 }

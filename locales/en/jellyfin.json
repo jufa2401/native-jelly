@@ -1,4 +1,76 @@
 {
+  "jellyfin.subtitles.indexing": {
+    "value": "Waiting for Jellyfin to list the new subtitle…",
+    "description": "Subtitle provider menu while Jellyfin scans for a newly downloaded sidecar"
+  },
+  "jellyfin.subtitles.all_languages": {
+    "value": "All languages",
+    "description": "Action opening the alphabetical language index"
+  },
+  "jellyfin.subtitles.use": {
+    "value": "Use subtitle",
+    "description": "Action selecting the newly downloaded subtitle track"
+  },
+  "jellyfin.subtitles.title": {
+    "value": "Download subtitles",
+    "description": "Subtitle provider menu: title"
+  },
+  "jellyfin.subtitles.language": {
+    "value": "Subtitle language",
+    "description": "Subtitle provider menu: language"
+  },
+  "jellyfin.subtitles.loading": {
+    "value": "Loading subtitle options…",
+    "description": "Subtitle provider menu: loading"
+  },
+  "jellyfin.subtitles.searching": {
+    "value": "Searching subtitle providers…",
+    "description": "Subtitle provider menu: searching"
+  },
+  "jellyfin.subtitles.downloading": {
+    "value": "Downloading and checking for the new track…",
+    "description": "Subtitle provider menu: downloading"
+  },
+  "jellyfin.subtitles.refused": {
+    "value": "Ask your administrator to enable subtitle downloads for your account.",
+    "description": "Subtitle provider menu: refused"
+  },
+  "jellyfin.subtitles.unavailable": {
+    "value": "Could not reach the subtitle service. Try again.",
+    "description": "Subtitle provider menu: unavailable"
+  },
+  "jellyfin.subtitles.empty": {
+    "value": "No matches. Try another language or check the subtitle providers on your Jellyfin server.",
+    "description": "Subtitle provider menu: empty"
+  },
+  "jellyfin.subtitles.ready": {
+    "value": "Subtitle downloaded.",
+    "description": "Subtitle provider menu: ready"
+  },
+  "jellyfin.subtitles.pending": {
+    "value": "Jellyfin has not listed this subtitle yet. Refresh tracks to check again.",
+    "description": "Subtitle provider menu: pending"
+  },
+  "jellyfin.subtitles.refresh": {
+    "value": "Refresh tracks",
+    "description": "Subtitle provider menu: refresh"
+  },
+  "jellyfin.subtitles.refreshed": {
+    "value": "New subtitle tracks are available. Choose one in the track list.",
+    "description": "Subtitle provider menu: refreshed"
+  },
+  "jellyfin.subtitles.match": {
+    "value": "Exact match",
+    "description": "Subtitle provider menu: match"
+  },
+  "jellyfin.subtitles.search_again": {
+    "value": "Search again",
+    "description": "Subtitle provider menu: search again"
+  },
+  "jellyfin.subtitles.back": {
+    "value": "Back to tracks",
+    "description": "Subtitle provider menu: back"
+  },
   "jellyfin.login.title": {
     "value": "Sign in to Jellyfin",
     "description": "Jellyfin sign-in screen title"
@@ -242,5 +314,93 @@
   "jellyfin.login.error_needs_consent": {
     "value": "This server isn't using a secure connection. Connect to it again to allow that.",
     "description": "Jellyfin sign-in error: the server speaks only plain http and connecting without encryption has not been allowed"
+  },
+  "jellyfin.playlist.edit": {
+    "value": "Edit playlist",
+    "description": "Open the playlist editor from the poster browser"
+  },
+  "jellyfin.playlist.rating": {
+    "value": "Audience",
+    "description": "Label beside the community score out of ten"
+  },
+  "jellyfin.playlist.title": {
+    "value": "Playlists",
+    "description": "Playlist manager: Playlists"
+  },
+  "jellyfin.playlist.add": {
+    "value": "Add to playlist",
+    "description": "Playlist manager: Add to playlist"
+  },
+  "jellyfin.playlist.new": {
+    "value": "New playlist",
+    "description": "Playlist manager: New playlist"
+  },
+  "jellyfin.playlist.rename": {
+    "value": "Rename playlist",
+    "description": "Playlist manager: Rename playlist"
+  },
+  "jellyfin.playlist.name": {
+    "value": "Playlist name",
+    "description": "Playlist manager: Playlist name"
+  },
+  "jellyfin.playlist.save": {
+    "value": "Save name",
+    "description": "Playlist manager: Save name"
+  },
+  "jellyfin.playlist.open": {
+    "value": "View details",
+    "description": "Playlist manager: View details"
+  },
+  "jellyfin.playlist.up": {
+    "value": "Move up",
+    "description": "Playlist manager: Move up"
+  },
+  "jellyfin.playlist.down": {
+    "value": "Move down",
+    "description": "Playlist manager: Move down"
+  },
+  "jellyfin.playlist.remove": {
+    "value": "Remove from playlist",
+    "description": "Playlist manager: Remove from playlist"
+  },
+  "jellyfin.playlist.confirm": {
+    "value": "Remove this entry from the playlist?",
+    "description": "Playlist manager: Remove this entry from the playlist?"
+  },
+  "jellyfin.playlist.pick": {
+    "value": "Choose a playlist for this video.",
+    "description": "Playlist manager: Choose a playlist for this video."
+  },
+  "jellyfin.playlist.empty": {
+    "value": "This playlist is empty. To add a video, hold OK on a movie or episode and choose Add to playlist.",
+    "description": "Playlist manager: This playlist is empty. To add a video, hold OK on a movie or episode and choose Add to playlist."
+  },
+  "jellyfin.playlist.none": {
+    "value": "Create your first video playlist.",
+    "description": "Playlist manager: Create your first video playlist."
+  },
+  "jellyfin.playlist.loading": {
+    "value": "Loading playlists…",
+    "description": "Playlist manager: Loading playlists…"
+  },
+  "jellyfin.playlist.loading_entries": {
+    "value": "Loading playlist…",
+    "description": "Playlist manager: Loading playlist…"
+  },
+  "jellyfin.playlist.saved": {
+    "value": "Video added to playlist.",
+    "description": "Playlist manager: Video added to playlist."
+  },
+  "jellyfin.playlist.denied": {
+    "value": "Your Jellyfin account does not have permission to do this.",
+    "description": "Playlist manager: Your Jellyfin account does not have permission to do this."
+  },
+  "jellyfin.playlist.failed": {
+    "value": "Jellyfin could not complete this request.",
+    "description": "Playlist manager: Jellyfin could not complete this request."
+  },
+  "jellyfin.playlist.already_present": {
+    "value": "This title is already in this playlist.",
+    "description": "Shown when the selected video is already a member of the chosen playlist."
   }
 }

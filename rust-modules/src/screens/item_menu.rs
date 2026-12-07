@@ -92,6 +92,7 @@ pub(crate) enum Action {
     /// playing the item again picks up where it left off (see
     /// `plex::Client::remove_from_continue_watching`).
     RemoveFromDeck(String),
+    AddToPlaylist(String),
 }
 
 impl Action {
@@ -120,7 +121,8 @@ impl Action {
             | Action::MarkWatched(rk)
             | Action::MarkUnwatched(rk)
             | Action::PlayFromStart(rk)
-            | Action::RemoveFromDeck(rk) => rk,
+            | Action::RemoveFromDeck(rk)
+            | Action::AddToPlaylist(rk) => rk,
             Action::PlayTrailer { rk, .. } => rk,
         }
     }
@@ -135,6 +137,7 @@ impl Action {
             Action::PlayFromStart(_) => 5,
             Action::RemoveFromDeck(_) => 6,
             Action::PlayTrailer { .. } => 7,
+            Action::AddToPlaylist(_) => 8,
         };
         c.u32(tag).str(self.rk());
         if let Action::GoToShow(_, season) = self {
@@ -189,6 +192,7 @@ pub(crate) enum ItemRow {
     PlayFromStart,
     PlayTrailer,
     RemoveFromDeck,
+    AddToPlaylist,
 }
 
 impl ItemRow {
@@ -209,6 +213,7 @@ impl FormId for ItemRow {
             ItemRow::PlayFromStart => 5,
             ItemRow::PlayTrailer => 6,
             ItemRow::RemoveFromDeck => 7,
+            ItemRow::AddToPlaylist => 8,
         })
     }
 }
@@ -224,10 +229,10 @@ type ItemForm = Form<ItemRow, Action, Infallible>;
 /// state group is one row or two off [`state_rows`], so this list has no fixed length.
 #[cfg(test)]
 fn build(m: &PmsMovie, from_deck: bool) -> ItemForm {
-    build_with(m, from_deck, None)
+    build_with(m, from_deck, None, false)
 }
 
-fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::Extra>) -> ItemForm {
+fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::Extra>, jellyfin: bool) -> ItemForm {
     let leaf = m.kind == 0 || m.kind == 3;
     let mut sec = FormSection::new(""); // no header: the card behind the panel IS the title
 
@@ -280,6 +285,8 @@ fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::E
         trailer.filter(|_| m.kind == 0 || m.kind == 1),
         &m.title,
     );
+
+    if leaf && jellyfin { sec = playlist_row(sec, &m.rk); }
 
     // ---- and, only on a Continue Watching card, the row that takes it off the deck ----
     // Gated on the SHELF, not on the item: the action is meaningless anywhere else (nothing to
@@ -391,8 +398,14 @@ fn state_rows(
 /// episode two ways — and with no nav group there is no separator either ([`build`]'s rule: the
 /// divider only exists when there is a group above it). An episode is a LEAF, so all three states are
 /// reachable and a part-watched one gets the pair, exactly as a shelf card does.
-fn build_episode(rk: &str, mark: PosterMark) -> ItemForm {
-    Form::new().section(state_rows(FormSection::new(""), rk, mark, true, None, ""))
+fn build_episode(rk: &str, mark: PosterMark, jellyfin: bool) -> ItemForm {
+    let sec = state_rows(FormSection::new(""), rk, mark, true, None, "");
+    Form::new().section(if jellyfin { playlist_row(sec, rk) } else { sec })
+}
+
+fn playlist_row(sec: FormSection<ItemRow, Action, Infallible>, rk: &str) -> FormSection<ItemRow, Action, Infallible> {
+    sec.item(ItemRow::AddToPlaylist, RowKind::Button, Action::AddToPlaylist(rk.to_owned()),
+        Row::new(nj_platform::i18n::msg::jellyfin_playlist_add()).licon(Icon::Plus))
 }
 
 /// The DETAIL page's season strip: [`build_episode`]'s row set with the one difference a season
@@ -490,12 +503,13 @@ impl ItemMenuScreen {
             return;
         }
         self.built = true;
+        let jellyfin = crate::catalog::client_for(self.arg.sid).is_some_and(|c| c.jf().is_some());
         let form = match &self.arg.kind {
             ItemMenuKind::Card { row, from_deck } => {
                 let trailer = cached_trailer(self.arg.sid, row, meta);
-                build_with(row, *from_deck, trailer.as_ref())
+                build_with(row, *from_deck, trailer.as_ref(), jellyfin)
             }
-            ItemMenuKind::Episode { mark } => build_episode(&self.arg.rk, *mark),
+            ItemMenuKind::Episode { mark } => build_episode(&self.arg.rk, *mark, jellyfin),
             ItemMenuKind::Season { mark } => build_season(&self.arg.rk, *mark),
         };
         // a short list of one-line actions — BODY labels, not menu-size HEADLINE
@@ -826,13 +840,25 @@ mod tests {
         built(super::build(m, from_deck))
     }
     fn build_with(m: &PmsMovie, from_deck: bool, trailer: Option<&crate::metadata::Extra>) -> Built {
-        built(super::build_with(m, from_deck, trailer))
+        built(super::build_with(m, from_deck, trailer, false))
     }
     fn build_episode(rk: &str, mark: PosterMark) -> Built {
-        built(super::build_episode(rk, mark))
+        built(super::build_episode(rk, mark, false))
     }
     fn build_season(rk: &str, mark: PosterMark) -> Built {
         built(super::build_season(rk, mark))
+    }
+
+    #[test]
+    fn only_jellyfin_movies_and_episodes_offer_the_playlist_picker() {
+        for kind in 0..=3 {
+            for jellyfin in [false, true] {
+                let menu = built(super::build_with(&item(kind, PosterMark::None), false, None, jellyfin));
+                assert_eq!(menu.offers(ItemRow::AddToPlaylist), jellyfin && matches!(kind, 0 | 3));
+            }
+        }
+        let episode = built(super::build_episode("42", PosterMark::None, true));
+        assert_eq!(episode.action(ItemRow::AddToPlaylist), Action::AddToPlaylist("42".into()));
     }
     impl Built {
         /// The row ids in drawn order (the separator is not a row).
@@ -1802,6 +1828,7 @@ mod tests {
         // A row captures its text when it is BUILT, so the menus are rebuilt inside each language.
         let all_menus = || {
             let mut menus: Vec<(String, Built)> = Vec::new();
+            menus.push(("Jellyfin episode".into(), built(super::build_episode("42", PosterMark::InProgress, true))));
             for kind in 0..=3 {
                 for mark in marks {
                     for from_deck in [false, true] {

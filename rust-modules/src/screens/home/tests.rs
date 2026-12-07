@@ -114,12 +114,13 @@ fn every_tab_pill_round_trips_through_the_focus_packing() {
         (STRIP_MOVIES_ELEM, HomeReq::Tab(HomeTab::Movies)),
         (STRIP_SHOWS_ELEM, HomeReq::Tab(HomeTab::Shows)),
         (STRIP_SEARCH_ELEM, HomeReq::Tab(HomeTab::Search)),
+        (HomeTab::Playlists.strip_elem(), HomeReq::Tab(HomeTab::Playlists)),
         (STRIP_ACCOUNT_ELEM, HomeReq::Account),
     ];
     for (elem, want) in cases {
         assert_eq!(HomeScreen::request_for_strip(elem), Some(want));
     }
-    assert_eq!(HomeScreen::request_for_strip(STRIP_ACCOUNT_ELEM + 1), None);
+    assert_eq!(HomeScreen::request_for_strip(HomeTab::Playlists.strip_elem() + 1), None);
     for page_key in [HERO_PLAY_ELEM, HERO_INFO_ELEM, FIRST_ITEM_ELEM] {
         assert_eq!(HomeScreen::request_for_strip(page_key), None);
     }
@@ -488,7 +489,7 @@ fn the_status_screen_takes_ok_but_never_the_top_band() {
         &stamped.fx,
         Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Retry)))
     )));
-    for elem in [STRIP_HOME_ELEM, STRIP_MOVIES_ELEM, STRIP_SHOWS_ELEM, STRIP_SEARCH_ELEM, STRIP_ACCOUNT_ELEM] {
+    for elem in [STRIP_HOME_ELEM, STRIP_MOVIES_ELEM, STRIP_SHOWS_ELEM, STRIP_SEARCH_ELEM, HomeTab::Playlists.strip_elem(), STRIP_ACCOUNT_ELEM] {
         let (_, out, _) = step(&mut s, snapshot.view(), None, &ScreenEvent::Activate(elem));
         let expected = HomeScreen::request_for_strip(elem).unwrap();
         assert!(has_home(&out, |r| *r == expected));
@@ -1915,6 +1916,7 @@ fn addressed_focus_commands_reseat_only_through_enter_fresh() {
         (HomeTab::Movies, STRIP_MOVIES_ELEM),
         (HomeTab::Shows, STRIP_SHOWS_ELEM),
         (HomeTab::Search, STRIP_SEARCH_ELEM),
+        (HomeTab::Playlists, HomeTab::Playlists.strip_elem()),
     ] {
         let (_, strip, _) = step(
             &mut s,

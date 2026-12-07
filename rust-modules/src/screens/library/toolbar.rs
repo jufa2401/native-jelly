@@ -94,7 +94,6 @@ impl LibraryScreen {
             At::Drawn => (&self.layout, self.scroll.pos),
             At::SpringTarget => (&self.target_layout, self.scroll_target),
         };
-        Rect::new(x, CONTENT_TOP + layout.grid_block_top() + crate::ui::consts::TITLE_DY + CARD_DY - scroll,
-            self.toolbar_chip(elem, cx).width(cx.measure), 52.0)
+        Rect::new(x, layout.toolbar_y(scroll), self.toolbar_chip(elem, cx).width(cx.measure), layout::CHIP_H)
     }
 }

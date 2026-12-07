@@ -43,6 +43,11 @@ pub(crate) enum AppFx {
     SessionEffect(crate::auth::owner::SessionFx),
     /// Account and install preference IO, admitted by the application before work starts.
     Preferences(PreferenceCmd),
+    Playlist {
+        sid: crate::catalog::ServerId,
+        request: crate::jf::playlists::Request,
+        reply: std::sync::mpsc::Sender<Result<crate::jf::playlists::Reply, crate::jf::playlists::Error>>,
+    },
     /// A store command, executed as a `Deliver` to the store machine in the same drain.
     Store(StoreId, StoreCmd),
     /// Poll only the store work this visible route owns, after its read-only step returns.
@@ -66,6 +71,7 @@ pub(crate) enum AppFx {
     ItemMenu(ItemMenuReq),
     /// The Jellyfin sign-in screen's network steps and its handoff — see [`JfAuthCmd`].
     JfAuth(JfAuthCmd),
+    RemoteSubtitle(crate::metadata::subtitle_download::Command),
 }
 
 /// **What the Jellyfin sign-in screen asks for.** Every network step runs on a worker
@@ -237,6 +243,8 @@ pub(crate) enum PlayerReq {
     /// take the playback session's `&mut`, which a screen never has (§2.2) — so the panel decides
     /// and the loop performs, exactly as every other request in this enum.
     CommitTrack(crate::appkit::track_menu::TrackCommit),
+    SubtitleDownloads { target: crate::jf::subtitles::Target, anchor: [u32; 4] },
+    UseDownloadedSubtitle { target: crate::jf::subtitles::Target, stream_id: i64 },
     /// **Present one of the player's overlays directly** (restructure phase 12) — the tabs row's OK
     /// (`OverlayKind::Info`/`::Chapters`, the old `key_ok`'s `focus == 2` arm) and the failure
     /// read-out's own recovery escape (`OverlayKind::More { quality: true }`, the old
@@ -290,6 +298,24 @@ pub(crate) enum HomeTab {
     Movies,
     Shows,
     Search,
+    Playlists,
+}
+
+impl HomeTab {
+    pub(crate) fn library(kind: crate::browse::SecKind) -> Self {
+        match kind { crate::browse::SecKind::Movie => Self::Movies, crate::browse::SecKind::Show => Self::Shows }
+    }
+
+    pub(crate) const fn strip_elem(self) -> u32 {
+        crate::ui::dispatch::STRIP_BASE + match self {
+            Self::Home => 0, Self::Movies => 1, Self::Shows => 2, Self::Search => 3, Self::Playlists => 5,
+        }
+    }
+
+    pub(crate) fn from_strip_elem(elem: u32) -> Option<Self> {
+        [Self::Home, Self::Movies, Self::Shows, Self::Search, Self::Playlists]
+            .into_iter().find(|tab| tab.strip_elem() == elem)
+    }
 }
 
 /// Addressed bootstrap/diagnostic intentions. They use the same owned step and focus engine as
@@ -901,6 +927,8 @@ pub(crate) const PAGE_MEMORY_SHAPE: &str = "PageMemory{None,Detail:{spot:Spot{se
 
 /// Effects cross the screen/loop boundary; screens do not poll one another's pending latches.
 pub(crate) enum ContentReq {
+    MainTab(HomeTab),
+    Account,
     Push(ContentArg),
     Present(ContentArg),
     Back,
@@ -964,6 +992,8 @@ pub(crate) enum ContentPanel {
     /// *Audio & Subtitles* (`screens::track_choice`), the pre-play track chooser, anchored to the
     /// drawn rect of the pill that opened it, as `Versions` is.
     TrackChoice { anchor: [u32; 4] },
+    /// Add the movie on this details page to a custom video playlist.
+    AddToPlaylist,
     /// *Track information* (`screens::tracks_panel`), opened at 1-based `page`. Every interactive
     /// opening passes 1; `/tmp/nativejelly-tracks=<n>` is the only caller that does not, and it is
     /// what makes a headless capture of page 2 possible at all.
@@ -1026,8 +1056,12 @@ impl ContentPanel {
                 let (sid, rk) = subject?;
                 (
                     Style::Compact,
-                    AppArg::TrackChoice(crate::screens::track_choice::TrackChoiceArg { host, sid, rk: rk.to_string(), anchor }),
+                    AppArg::TrackChoice(crate::screens::track_choice::TrackChoiceArg { host, sid, rk: rk.to_string(), anchor, playing_part: None }),
                 )
+            }
+            Self::AddToPlaylist => {
+                let (sid, rk) = subject?;
+                (Style::Opaque { snapshot: true }, AppArg::Playlists { sid, item: Some(rk.to_owned()) })
             }
             Self::Tracks { page } => (
                 Style::Alert,
@@ -1213,6 +1247,7 @@ pub(crate) enum LoopReq {
     /// software, and LG requires the privacy notice to be readable in the app rather than only on
     /// the store listing.
     AccountSettings,
+    AccountPlaylists,
     /// Lab builds only, and it changes no route: the tester stays where they were and the toast
     /// says what happened.
     AccountSendDiagnostics,
@@ -1539,6 +1574,7 @@ pub(crate) enum AppArg {
     /// was presented over, which the container already knows and does not replace, so there is
     /// neither a host to name nor a destination to "close back to".
     AccountMenu,
+    Playlists { sid: crate::catalog::ServerId, item: Option<String> },
     /// The item context menu (`screens::item_menu`), presented on the shared `ModalStack` over
     /// whichever card surface the hold happened on. **Everything the popover is about travels on
     /// the argument** — the row, its server, the anchor it hangs beside, and the two bits an
@@ -1612,11 +1648,11 @@ pub(crate) enum AppArg {
 pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,Search,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(quality:bool)},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
-     TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
+     Playlists{sid:u32,item:Option<str>},TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool},\
      Versions{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
-     TrackChoice{host:u32,sid:u32,rk:str,anchor:[u32;4]}}";
+     TrackChoice{host:u32,sid:u32,rk:str,anchor:[u32;4],playing_part:opt<str>}}";
 
 impl LogicalState for AppArg {
     fn write(&self, c: &mut Canon) {
@@ -1637,6 +1673,10 @@ impl LogicalState for AppArg {
             // branch: this canon tag is the surface's identity in a recorded state, so two
             // surfaces merged from two lanes may not share one. 4/5 are the library and player
             // menus; 6/7 are the two Detail panels above.
+            Self::Playlists { sid, item } => {
+                c.u32(35).u32(u32::from(sid.raw())).bool(item.is_some());
+                if let Some(rk) = item { c.str(rk); }
+            }
             Self::AccountMenu => { c.u32(8); }
             Self::ItemMenu(arg) => { c.u32(9); arg.write(c); }
             // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
@@ -1666,7 +1706,7 @@ impl crate::ui::screen::ScreenArg for AppArg {
     /// them fade the bar with the page.
     fn chrome(&self) -> Chrome {
         match self {
-            AppArg::Home | AppArg::Library | AppArg::Search => Chrome::TabBar,
+            AppArg::Home | AppArg::Library | AppArg::Search | AppArg::Playlists { item: None, .. } => Chrome::TabBar,
             AppArg::Login
             | AppArg::Profiles
             | AppArg::Onboard
@@ -1675,6 +1715,7 @@ impl crate::ui::screen::ScreenArg for AppArg {
             | AppArg::Settings(_)
             | AppArg::FirstRunConsent(_)
             | AppArg::LibraryMenu(_)
+            | AppArg::Playlists { item: Some(_), .. }
             | AppArg::AccountMenu
             | AppArg::ItemMenu(_)
             | AppArg::PlayerOverlay(_)
@@ -1707,6 +1748,7 @@ impl crate::ui::screen::ScreenArg for AppArg {
             // phase deleted them, and not the 17/18 these two carried on their own branch: ids
             // are allocated forward here so a retired identity is never handed to the screen
             // that replaced it, and so two lanes' surfaces cannot collide on one.
+            AppArg::Playlists { .. } => 36,
             AppArg::AccountMenu => 19,
             // One id for all three entry points (a card, an episode still, a season tab): they are
             // three row sets of ONE screen, and `same_instance` must never let the container think
@@ -1749,6 +1791,9 @@ impl crate::ui::screen::ScreenArg for AppArg {
         // carries no overlay at all any more, which is what makes a BACK out of the track menu
         // dismiss a surface instead of remounting the page (the reuse-vs-remount risk this rule
         // exists for).
+        if let (Self::Playlists { sid: a, item: left }, Self::Playlists { sid: b, item: right }) = (self, other) {
+            return a == b && left == right;
+        }
         if let (Self::PlayerOverlay(a), Self::PlayerOverlay(b)) = (self, other) {
             return a.kind.slot() == b.kind.slot();
         }
@@ -1830,6 +1875,7 @@ where
         };
         match arg {
             AppArg::LibraryMenu(arg) => Box::new(crate::screens::library::menu::LibraryMenu::new(entry, arg.clone())),
+            AppArg::Playlists { sid, item } => Box::new(crate::screens::playlists::PlaylistsScreen::new(entry, id, *sid, item.clone())),
             AppArg::AccountMenu => Box::new(crate::screens::account_menu::AccountMenuScreen::new(entry)),
             AppArg::ItemMenu(arg) => Box::new(crate::screens::item_menu::ItemMenuScreen::new(entry, arg.clone())),
             AppArg::PlayerOverlay(arg) => Box::new(
@@ -1993,6 +2039,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             kind: LibraryMenuKind::Sort,
             anchor: [0; 4],
         }),
+        AppArg::Playlists { sid: crate::catalog::ServerId::UNSET, item: Some("1".into()) },
         AppArg::AccountMenu,
         AppArg::ItemMenu(ItemMenuArg {
             sid: crate::catalog::ServerId::UNSET,
@@ -2022,6 +2069,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             anchor: [0; 4],
         }),
         AppArg::TrackChoice(crate::screens::track_choice::TrackChoiceArg {
+            playing_part: None,
             host: nj_machine::machine::InstanceId(1),
             sid: crate::catalog::ServerId::UNSET,
             rk: "1".into(),
@@ -2039,6 +2087,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
     for a in &args {
         match a {
             AppArg::LibraryMenu(_)
+            | AppArg::Playlists { item: Some(_), .. }
             | AppArg::AccountMenu
             | AppArg::ItemMenu(_)
             | AppArg::AltSources(_)
@@ -2051,9 +2100,10 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::PlayerOverlay(_)
             | AppArg::Settings(_)
             | AppArg::FirstRunConsent(_) => {}
-            // The eight PAGE variants. Named rather than swept into a `_`, so the exhaustiveness
+            // The PAGE variants. Named rather than swept into a `_`, so the exhaustiveness
             // above is real and a new SURFACE variant cannot land in a catch-all.
-            AppArg::Login
+            AppArg::Playlists { item: None, .. }
+            | AppArg::Login
             | AppArg::Profiles
             | AppArg::Onboard
             | AppArg::Home
@@ -2122,6 +2172,7 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
     crate::screens::track_choice::SHAPE[0],
     crate::screens::track_choice::SHAPE[1],
     crate::screens::jf_users::SHAPE,
+    crate::screens::playlists::SHAPE,
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -2240,7 +2291,11 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x25225533d7b73f9f. Synthetic anchors are rerecorded.
 // Rapid taps also record their latest deferred jump while a previous seek lands.
 // Previous pin: 0xc64a75618ef316c8. Synthetic anchors are rerecorded.
-const SCREEN_SHAPES_PIN: u64 = 0x682dd283a9d69632;
+// The playlist tab, picker and grid add their route and recorded screen state.
+// Previous pin: 0x682dd283a9d69632.
+// The subtitle picker records the playing file, language selection and download progress.
+// Previous pin: 0xd0e602baf8cbbcc8.
+const SCREEN_SHAPES_PIN: u64 = 0x2be7d8d418ed2778;
 
 #[cfg(test)]
 mod arg_tests {
@@ -2307,7 +2362,7 @@ mod arg_tests {
     /// stated as a rule.
     #[test]
     fn the_profile_chip_is_offered_on_exactly_the_bar_wearing_pages() {
-        for r in [AppArg::Home, AppArg::Library, AppArg::Search] {
+        for r in [AppArg::Home, AppArg::Library, AppArg::Search, AppArg::Playlists { sid: crate::catalog::ServerId::UNSET, item: None }] {
             assert!((r.chrome() == Chrome::TabBar), "a bar-wearing page carries the chip");
         }
         for r in [

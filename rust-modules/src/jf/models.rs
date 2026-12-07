@@ -68,6 +68,7 @@ pub struct UserConfiguration {
 #[serde(default, rename_all = "PascalCase")]
 pub struct UserPolicy {
     pub is_administrator: bool,
+    pub enable_subtitle_management: Option<bool>,
     pub is_disabled: bool,
     pub enable_media_playback: bool,
     pub enable_video_playback_transcoding: bool,
@@ -145,6 +146,8 @@ pub struct MediaStream {
     pub is_forced: bool,
     pub is_hearing_impaired: bool,
     pub is_external: bool,
+    /// For a sidecar this identifies its file across server stream-index changes.
+    pub path: Option<String>,
     pub is_text_subtitle_stream: bool,
     pub supports_external_stream: bool,
     /// How a PlaybackInfo answer delivers this subtitle to the playback it negotiated:
@@ -231,6 +234,10 @@ pub struct BaseItemDto {
     pub server_id: String,
     #[serde(rename = "Type")]
     pub kind: String,
+    /// Audio or Video for media and playlists. An empty playlist may omit this.
+    pub media_type: Option<String>,
+    /// Identifies an occurrence in the playlist items response.
+    pub playlist_item_id: Option<String>,
     /// `movies | tvshows | boxsets | music | homevideos | …` on a library view.
     pub collection_type: Option<String>,
     pub is_folder: bool,

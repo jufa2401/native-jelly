@@ -328,3 +328,13 @@ The entry sits beside the old caption's measurement at frame 492. All 10,364 ori
 remain byte-for-byte unchanged when that one new line is removed: no manifest, state hash,
 input, effect, result, landing, present, focus or hit expectation was rebaselined. The alphabet
 adds this exact formatter output with its source, rather than a general metadata pattern.
+
+The custom playlist page and its app route changed the capture fingerprint from
+`14910502619651615639` to `1925559991872603357`. All three anchors were re-recorded
+against the seed-1 mock server in the Linux simulator. The Home, Settings and Filmography
+flows contain 48, 123 and 223 frames respectively.
+
+The subtitle picker now records its language navigation, active media source and download
+progress. Its capture fingerprint is `8056876293957506481`. All three anchors were re-recorded
+against the seed-1 mock server in the Linux simulator. The Home, Settings and Filmography
+flows contain 40, 83 and 183 frames respectively.

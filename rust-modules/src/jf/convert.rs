@@ -124,7 +124,7 @@ pub fn iso_to_unix(s: &str) -> i64 {
 }
 
 /// ISO 639-2 (bibliographic or terminology) → (ISO 639-1, English name).
-fn language(code: &str) -> Option<(&'static str, &'static str)> {
+pub(super) fn language(code: &str) -> Option<(&'static str, &'static str)> {
     const T: &[(&str, &str, &str, &str)] = &[
         ("eng", "eng", "en", "English"), ("fre", "fra", "fr", "French"), ("ger", "deu", "de", "German"),
         ("spa", "spa", "es", "Spanish"), ("ita", "ita", "it", "Italian"), ("por", "por", "pt", "Portuguese"),

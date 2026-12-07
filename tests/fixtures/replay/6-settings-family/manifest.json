@@ -1,7 +1,7 @@
 {
  "anchor": true,
  "blobs": false,
- "build": "0.10.0-dev",
+ "build": "0.13.0-dev",
  "clock": {
   "start": 0
  },
@@ -53,8 +53,8 @@
        "address": "127.0.0.1",
        "machine_id": "",
        "name": "",
-       "origin": "http://127.0.0.1:32498",
-       "port": 32498,
+       "origin": "http://127.0.0.1:34506",
+       "port": 34506,
        "tier": "local",
        "token": "s00000002"
       }
@@ -169,11 +169,11 @@
    ],
    "version": 1
   },
-  "hash": 18417354958855243554,
+  "hash": 1443175361872516456,
   "probe": "controlled=home version=1"
  },
  "schema": 3,
- "state_fp": 14910502619651615639,
+ "state_fp": 8056876293957506481,
  "triggers": [
   "nativejelly-app-init",
   "nativejelly-rec",

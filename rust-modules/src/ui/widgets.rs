@@ -2397,8 +2397,8 @@ fn chip_capsule(p: Painter, cap: Rect, e: f32, bar_material: Option<nj_gfx::gfx:
 
 /// **The top-left profile chip** — the whole control, not just its picture: the avatar texture (or
 /// an initial / person-glyph fallback) with the shared tile shadow + sheen, at [`CHIP_FRAME`], with
-/// `StripRender`'s `chip_expand` focus unfurl. Drawn verbatim by Home, the Library and Search, which is what a
-/// piece of SHARED chrome should mean. The session lookup (mutex + UserRef clone) is snapshotted
+/// `StripRender`'s `chip_expand` focus unfurl. All top-level tabs draw this control.
+/// The session lookup (mutex + UserRef clone) is snapshotted
 /// per profile GENERATION, not per frame.
 ///
 /// It used to take the rect and the focus amount from its caller, which is how the three screens
@@ -2570,8 +2570,7 @@ pub(crate) fn profile_chip_with(p: Painter, data: ProfileChipRead<'_>, chip_expa
 /// (`ui::screen::Scrim`, drawn by `ModalStack::draw_scrims`), for the one surface in the app that
 /// hangs off a piece of shared CHROME rather than off a card.
 ///
-/// It lives HERE, beside the chip itself, for the reason the chip does: the control is drawn
-/// verbatim by Home, the Library and Search, and the menu can be opened from any of the three.
+/// Every shared-bar page draws this control and can open the account menu.
 /// It was Home's own `redraw_profile_chip` while Home was the only screen
 /// whose chip could be pressed, which would have lifted the HOME chip's spring over whichever page
 /// the user was actually on — and there is only one chip, so there is only one lift.
@@ -5377,18 +5376,18 @@ impl TabStrip {
 }
 
 // ---- The shared top tab row: profile chip leads at the margin, the global destinations
-// (Home | Movies | TV Shows | Search) sit CENTERED — the tvOS tab-bar idiom. Drawn by BOTH the Home screen and the
+// (Home | Movies | TV Shows | Playlists | Search) sit CENTERED — the tvOS tab-bar idiom. Drawn by BOTH the Home screen and the
 // Library screen so they read as one global tab bar; the pill rects live here so both
 // screens' pointer paths share [`tab_pill_at`]. ----
-/// The global destinations: **Home, then a pill per type that HAS a favourite library, then
-/// Search** — two to four of them.
+/// The global destinations are Home, each favourite library type, Playlists on a signed-in
+/// Jellyfin server, and Search.
 ///
 /// Movies and TV Shows are still TYPE pills rather than discovered Plex sections, so discovery,
 /// failure and roster changes never REORDER navigation and a friend's tenth film library never adds
 /// a stop. **What changed on 2026-09-05 is that they can be REMOVED**: the Favorite libraries
 /// switch governs the strip, so a type left with no favourite draws no pill at all
 /// (`browse::tab_has_favorite`). This doc said "never remove or reorder"; half of it is still the
-/// deliverable and half of it is now the opposite, which is why [`Pill::Section`] carries a
+/// deliverable and half of it is now the opposite, which is why each library destination carries a
 /// `SecKind` — a bare index means something different once a pill can vanish.
 /// The Search pill is SQUARE: 60×60, the icon's own air rather than a word's, so a mark does not
 /// wear the padding a label needs (`ui_kits/tv-app/SearchScreen.jsx`). Every other pill keeps
@@ -5431,7 +5430,7 @@ const TAB_GAP: f32 = 16.0;
 const TAB_SIDE_CLEAR: f32 = CHIP_FRAME.x + CHIP_D + theme::space::MD;
 const TAB_VIEW_MAX: f32 = crate::ui::consts::SCR_W - 2.0 * (TAB_SIDE_CLEAR + TAB_TRACK_PAD);
 /// **The shared top bar's outermost drawn chrome, for the overscan audit**
-/// ([`crate::ui::consts::SAFE`]) — the one band Home, the Library and Search all wear, i.e. the
+/// ([`crate::ui::consts::SAFE`]) — the band all top-level tabs wear, i.e. the
 /// "main page" LG's checklist item #2 is about.
 ///
 /// Each rect is the widest/tallest state the thing can be in: the track at [`TAB_VIEW_MAX`] (past
@@ -5469,7 +5468,7 @@ pub(crate) fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
 const K_TAB_SCROLL: f32 = 240.0;
 /// **The shared top bar's motion state — owned by the application bridge, never a static**
 /// (restructure phase 12, PX-WIDGETS). The one `Bridge` that implements `Rig::draw_chrome` owns
-/// this scroll, capsule motion and chip unfurl across Home/Library/Search route changes. Captured
+/// this scroll, capsule motion and chip unfurl across tab changes. Captured
 /// profile/label resources live beside it in `ChromeSnapshot`; tab glass cadence, density and the
 /// material published by paint live in the application's per-frame `GlassPlan::tab` owner.
 ///
@@ -5482,15 +5481,13 @@ pub(crate) struct StripRender {
     /// Horizontal scroll of the strip inside its track; 0 whenever the whole row fits.
     tab_scroll: crate::ui::Spring,
     /// The top row's travelling capsules ([`TabStrip`]). Owned here for the same reason
-    /// `tab_scroll` is: ONE tab bar is drawn by three screens, and the capsule must carry ACROSS a
-    /// Home/Library/Search route flip — that carry IS the transition. Stepped from
+    /// `tab_scroll` is: the shared bar keeps its capsule in motion across tab changes. Stepped from
     /// [`StripRender::update`], so it moves on the PRESS frame: Library hands its *pending* section
     /// down here (`library::view_section`), which is what puts the capsule on the new pill while
     /// the grid is still dissolving under it.
     top_strip: TabStrip,
     /// How far the chip is into its focused face, 0..1. Owned here for the same reason `tab_scroll`
-    /// is: ONE bar is drawn by three screens, and the unfurl has to carry ACROSS a
-    /// Home↔Library↔Search route flip rather than restart on the far side. It lived in `home.rs`
+    /// is: the shared bar keeps its unfurl in motion across tab changes. It lived in `home.rs`
     /// while Home was the only screen the chip could be focused on.
     chip_expand: crate::ui::Spring,
 }

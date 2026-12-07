@@ -3983,7 +3983,7 @@ fn dts_core_channels(core: &[u8]) -> Option<u32> {
 /// spdif muxer writes and dts_restore_plus's passthrough feeds LG's PCM input. A receiver on S/PDIF
 /// or ARC sees the original DTS bitstream; nothing is decoded. `None` when the core is not 48 kHz,
 /// has an unusual block count, or does not fit its period (a 1536 kb/s core needs 2044 of 2040 bytes).
-fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
+fn dts_iec61937<'a>(core: &[u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     if core.len() < 9 || core[..4] != [0x7f, 0xfe, 0x80, 0x01] || (core[8] >> 2) & 0x0f != 13 {
         return None;
     }
@@ -3991,14 +3991,17 @@ fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
     let kind: u16 = match blocks { 16 => 0x0b, 32 => 0x0c, 64 => 0x0d, _ => return None };
     let period = blocks << 7;
     let len = core.len();
-    if len + (len & 1) > period - 8 {
+    let padded_len = len + (len & 1);
+    if padded_len > period - 8 {
         return None;
     }
-    let mut out = vec![0u8; period];
+    out.resize(period, 0);
+    // A shorter frame can leave bytes from the previous payload in the carrier padding.
+    out[8 + padded_len..].fill(0);
     out[..2].copy_from_slice(&0xf872u16.to_le_bytes());
     out[2..4].copy_from_slice(&0x4e1fu16.to_le_bytes());
     out[4..6].copy_from_slice(&kind.to_le_bytes());
-    out[6..8].copy_from_slice(&(((len + 1) & !1) as u16 * 8).to_le_bytes());
+    out[6..8].copy_from_slice(&(padded_len as u16 * 8).to_le_bytes());
     for (i, pair) in core.chunks(2).enumerate() {
         out[8 + 2 * i] = pair.get(1).copied().unwrap_or(0);
         out[9 + 2 * i] = pair[0];
@@ -4039,17 +4042,41 @@ mod dts_core_tests {
         core[4] = 0xfc; core[5] = 0x3c; // NBLKS=15 -> 16 blocks
         core[8] = 13 << 2;
         core[1002] = 0xab;
-        let out = super::dts_iec61937(&core).unwrap();
+        let mut scratch = Vec::new();
+        let out = super::dts_iec61937(&core, &mut scratch).unwrap();
         assert_eq!(out.len(), 2048);
         assert_eq!(out[..8], [0x72, 0xf8, 0x1f, 0x4e, 0x0b, 0x00, 0x60, 0x1f]);
         assert_eq!(out[8..12], [0xfe, 0x7f, 0x01, 0x80]);
         assert_eq!((out[8 + 1002], out[9 + 1002]), (0, 0xab));
         assert!(out[8 + 1004..].iter().all(|b| *b == 0));
-        assert!(super::dts_iec61937(&vec![0u8; 2041]).is_none());
+        assert!(super::dts_iec61937(&vec![0u8; 2041], &mut scratch).is_none());
         let mut big = core.clone(); big.resize(2041, 0);
-        assert!(super::dts_iec61937(&big).is_none(), "1536 kb/s cores do not fit");
+        assert!(super::dts_iec61937(&big, &mut scratch).is_none(), "1536 kb/s cores do not fit");
         let mut khz44 = core.clone(); khz44[8] = 12 << 2;
-        assert!(super::dts_iec61937(&khz44).is_none());
+        assert!(super::dts_iec61937(&khz44, &mut scratch).is_none());
+    }
+
+    #[test]
+    fn reused_iec61937_buffer_clears_padding_when_payload_or_period_changes() {
+        let mut scratch = Vec::new();
+        let mut frame = vec![0xa5; 7000];
+        frame[..9].copy_from_slice(&[0x7f, 0xfe, 0x80, 0x01, 0xfc, 0xfc, 0, 0, 13 << 2]);
+        assert_eq!(super::dts_iec61937(&frame, &mut scratch).unwrap().len(), 8192);
+        let allocation = scratch.as_ptr();
+
+        for (block_bits, len, period, kind) in [
+            (0xfc, 1003, 8192, 0x0d), (0x3c, 1004, 2048, 0x0b), (0x7c, 999, 4096, 0x0c),
+        ] {
+            frame[5] = block_bits;
+            let burst = super::dts_iec61937(&frame[..len], &mut scratch).unwrap();
+            assert_eq!(burst.len(), period);
+            assert_eq!(burst.as_ptr(), allocation);
+            assert_eq!(burst[4], kind);
+            let end = 8 + len.next_multiple_of(2);
+            assert_eq!(burst[end - 1], 0xa5);
+            if len % 2 == 1 { assert_eq!(burst[end - 2], 0); }
+            assert!(burst[end..].iter().all(|&b| b == 0));
+        }
     }
 
     fn core() -> Vec<u8> {
@@ -9558,6 +9585,8 @@ pub(crate) fn demux(
                     (*stream_codecpar(*streams.add(ai as usize))).codec_id
                 )).to_bytes() == b"dts";
                 let dts_iec = dts_audio && dts_iec;
+                // The audio queue copies each burst before the next packet reuses this buffer.
+                let mut dts_burst_buf = Vec::new();
                 // Lossless audio: the engine declared AC3 PLUS; feed silent E-AC-3 and queue the
                 // DTS-HD frames for player::es_carrier's ES-renderer swap.
                 let es_carrier = dts_iec && crate::player::es_carrier::on();
@@ -10087,9 +10116,9 @@ pub(crate) fn demux(
                             } else {
                                 None
                             };
-                        let dts_burst: Option<Vec<u8>> = match dts_core.as_deref() {
+                        let dts_burst = match dts_core.as_deref() {
                             Some(core) if dts_iec => {
-                                let Some(burst) = dts_iec61937(core) else {
+                                let Some(burst) = dts_iec61937(core, &mut dts_burst_buf) else {
                                     crate::player::log("ff: DTS core does not fit an IEC 61937 burst; refusing audio feed");
                                     if headroom.first_audio_ns.is_none() {
                                         // An unsupported source, not decoder evidence: the open
@@ -10110,7 +10139,7 @@ pub(crate) fn demux(
                             None
                         } else if let Some(framed) = framed.as_deref() {
                             Some(framed)
-                        } else if let Some(burst) = dts_burst.as_deref() {
+                        } else if let Some(burst) = dts_burst {
                             Some(burst)
                         } else if let Some(core) = dts_core.as_deref() {
                             Some(core)

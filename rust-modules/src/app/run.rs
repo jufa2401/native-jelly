@@ -334,9 +334,8 @@ fn clock_and_press(app: &mut App, fr: &mut Frame) {
     let (_, press_moving) = nj_machine::idle::scoped_motion(|| {
         app.input.press.tick(fr.now, fr.dt);
     });
-    // The motion of whatever page is UNDER a popover — Home, the Library or Search, since
-    // the profile chip is a stop on all three. It was `home_underlay_moving` while only Home
-    // could be underneath. The account popover's glass re-snapshots off this.
+    // The motion of the page under the account popover refreshes its glass. This was
+    // `home_underlay_moving` when Home alone carried the profile chip.
     fr.underlay_moving = press_moving;
 }
 
@@ -1305,12 +1304,12 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // piece of state. Phase 12, PX-PLAYER. This chain's head was that block's
         // `matches!(app.route, Route::Player)`, so what follows is now the head itself.)
         if chip_clicked(&app.route(), &app.ev) {
-            // The shared bar's profile chip, on whichever of the three screens is up. `key_ok`
-            // carries no matching `TopFocus::Chip` arm any more — Home, Library and Search are
+            // The shared bar's profile chip, on whichever tab page is up. `key_ok`
+            // carries no matching `TopFocus::Chip` arm any more — the tab pages are
             // all owned screens now, so the chip's focus/OK path is the shared engine's, not this
             // ladder's — and this arm itself is close to unreachable in practice: the
             // `owns_input()` early return above already claims every click for a mounted owned
-            // page, and Home/Library/Search (the only pages `chip_clicked` recognises) are
+            // page, and the pages `chip_clicked` recognises are
             // always mounted once their frame runs. What is left for this to catch is the
             // one-frame window before a page's body mounts.
             chip_activate(&mut app.pages);
@@ -2058,6 +2057,9 @@ fn loop_requests(app: &mut App) {
             // `(Frozen, Cached)` and never returns the page to `HostRender::Live` — the snapshot
             // survives the handover, which is what
             // `account_to_settings_never_unfreezes_the_host` pins.
+            crate::screens::registry::LoopReq::AccountPlaylists => {
+                super::bridge::nav_tab(&mut app.pages, &mut app.bridge, crate::screens::registry::HomeTab::Playlists, None, None);
+            }
             crate::screens::registry::LoopReq::AccountSettings => {
                 super::bridge::open_settings(&mut app.pages);
             }
@@ -2089,41 +2091,25 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // that page also UPDATES is the CONTAINER's question and is asked beside it, once, as
         // `bridge::host_frozen` — the host fold, off the surfaces' own `Style`.
 
-        if !super::bridge::host_frozen(&app.pages)
-            && matches!(app.route(), AppArg::Home)
-        {
-            crate::dev::scenarios::hero_osc_tick(app, fr.now);
-            crate::dev::scenarios::home_fold_osc_tick(app, fr.now);
-            crate::dev::scenarios::home_osc_tick(app, fr.now);
-            // only when home is actually drawn — stepping its 16×24 cell springs during
-            // Player/Detail frames was pure waste on the A53 (the ui::press dip/commit is driven
-            // route-agnostically right after `dt` above)
-            let (_, moving) = nj_machine::idle::scoped_motion(|| {
-                app.bridge.update_home_chrome(&mut app.pages, &mut app.glass, fr.dt);
-            });
-            fr.underlay_moving |= moving;
-        } else if !super::bridge::host_frozen(&app.pages)
-            && matches!(app.route(), AppArg::Library)
-        {
-            crate::dev::scenarios::lib_osc_tick(app, fr.now);
-            crate::dev::scenarios::lib_switch_tick(app, fr.now);
-            // scoped like Home's above, because this page can be the one UNDER the account
-            // popover now and its glass backdrop is refreshed off the underlay's motion
-            let (_, moving) = nj_machine::idle::scoped_motion(|| {
-                app.bridge.update_home_chrome(&mut app.pages, &mut app.glass, fr.dt);
-            });
-            fr.underlay_moving |= moving;
-        } else if !super::bridge::host_frozen(&app.pages)
-            && matches!(app.route(), AppArg::Search)
-        {
-            // Search wears the same shared bar as Home/Library (`ScreenArg::chrome() ==
-            // Chrome::TabBar`, `screens/registry.rs`), and
-            // `SearchScreen::tick` only steps the screen's OWN rows/springs — it never touches
-            // the strip's capsule/scroll/chip springs, which live in `Bridge`'s own
-            // `strip: StripRender` field. Without this arm those springs freeze at whatever the
-            // previously-drawn page left them at, and `ChromeSnapshot::members`'s published
-            // strip rects (read by pointer hit-testing and focus) go stale. This mirrors the
-            // Home/Library arms above rather than adding a fourth call site.
+        if !super::bridge::host_frozen(&app.pages) && super::bridge::Bridge::draws_chrome_for(&app.route()) {
+            match app.route() {
+                AppArg::Home => {
+                    crate::dev::scenarios::hero_osc_tick(app, fr.now);
+                    crate::dev::scenarios::home_fold_osc_tick(app, fr.now);
+                    crate::dev::scenarios::home_osc_tick(app, fr.now);
+                }
+                AppArg::Library => {
+                    crate::dev::scenarios::lib_osc_tick(app, fr.now);
+                    crate::dev::scenarios::lib_switch_tick(app, fr.now);
+                }
+                _ => {}
+            }
+            // SearchScreen::tick only steps its own rows. The shared capsule, scroll and
+            // profile-chip springs live in Bridge::strip. If the bar is drawn without this
+            // update, ChromeSnapshot::members keeps the preceding page's pointer/focus rects.
+            // Scope the motion so the account popover refreshes its glass over a moving page.
+            // Stepping Home's 16×24 cell springs on Player/Detail used to waste A53 time;
+            // the route-independent press dip/commit still runs just after dt.
             let (_, moving) = nj_machine::idle::scoped_motion(|| {
                 app.bridge.update_home_chrome(&mut app.pages, &mut app.glass, fr.dt);
             });
@@ -2653,6 +2639,7 @@ pub(crate) unsafe fn report(app: &mut App, fr: &mut Frame) {
                 AppArg::Content(crate::screens::registry::ContentArg::Collection(_)) =>
                     crate::focusprobe::Screen::Collection,
                 AppArg::Search => crate::focusprobe::Screen::Search,
+                AppArg::Playlists { item: None, .. } => crate::focusprobe::Screen::Playlists,
                 // The same words the heartbeat's `overlay=` uses, and — since phase 9 — from the
                 // same place: the SURFACE that is up. There is no second table; see
                 // `heartbeat_word_tests::focusprobe_player_overlay_delegates_to_the_shared_overlay_word_function`.
@@ -2669,6 +2656,7 @@ pub(crate) unsafe fn report(app: &mut App, fr: &mut Frame) {
                 | AppArg::ItemMenu(_)
                 | AppArg::PlayerOverlay(_)
                 | AppArg::AltSources(_)
+                | AppArg::Playlists { item: Some(_), .. }
                 | AppArg::Versions(_)
                 | AppArg::TrackChoice(_)
                 | AppArg::TracksPanel(_)

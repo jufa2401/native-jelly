@@ -67,6 +67,18 @@ pub fn thumb(it: &BaseItemDto) -> String {
     if own.is_empty() && it.kind == "Season" { series_primary(it) } else { own }
 }
 
+/// Artwork for a library or playlist card. Episode cards wear the series poster and
+/// retain the episode's own still for landscape tiles.
+pub fn poster_and_still(it: &BaseItemDto) -> (String, String) {
+    if it.kind != "Episode" {
+        return (thumb(it), String::new());
+    }
+    let still = primary(it);
+    let series = series_primary(it);
+    let poster = if series.is_empty() { still.clone() } else { series };
+    (poster, still)
+}
+
 /// The item's backdrop, else the one it inherits from its parent (an episode's series).
 pub fn backdrop(it: &BaseItemDto) -> String {
     match it.backdrop_image_tags.first() {

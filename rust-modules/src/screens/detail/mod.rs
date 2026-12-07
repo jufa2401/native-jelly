@@ -2706,6 +2706,15 @@ impl DetailScreen {
                 .ground(ground)
                 .scale(scale)
                 .draw(&Env::inert(), p),
+                hero::HeroCtl::AddToPlaylist if rect.w > hero::CD => {
+                    Button::new(nj_platform::i18n::msg::jellyfin_playlist_add_c().as_ptr(), theme::size::BODY, rect)
+                        .icon(crate::ui::icons::Icon::Plus)
+                        .focused(focused)
+                        .palette(palette)
+                        .ground(ground)
+                        .scale(scale)
+                        .draw(&Env::inert(), p)
+                }
                 hero::HeroCtl::Alt | hero::HeroCtl::Version | hero::HeroCtl::Tracks => {
                     let label = match ctl {
                         hero::HeroCtl::Alt => hero::alt_label(),
@@ -2722,6 +2731,7 @@ impl DetailScreen {
                 }
                 ctl => {
                     let icon = match ctl {
+                        hero::HeroCtl::AddToPlaylist => crate::ui::icons::Icon::Plus,
                         hero::HeroCtl::Restart => crate::ui::icons::Icon::Restart,
                         hero::HeroCtl::Trailer => crate::ui::icons::Icon::Trailer,
                         hero::HeroCtl::MarkWatched => crate::ui::icons::Icon::Check,
@@ -3755,7 +3765,7 @@ impl DetailScreen {
     }
 
     fn hero_set(&self, meta: crate::metadata::MetadataView<'_>) -> hero::HeroSet {
-        let (restart, mark, version, tracks) = self
+        let (restart, mark, version, tracks, playlist) = self
             .detail(meta)
             .map(|d| {
                 (
@@ -3763,9 +3773,14 @@ impl DetailScreen {
                     hero::hero_mark(d),
                     d.versions.len() > 1,
                     d.has_track_choice(),
+                    // A Jellyfin file identifies its own server format. Movies without a file
+                    // can also go in a playlist, using the page's registered server.
+                    d.kind == "movie"
+                        && (crate::jf::convert::media_source_id(&d.part).is_some()
+                            || (d.part.is_empty() && crate::catalog::client_for(d.sid).is_some_and(|c| c.jf().is_some()))),
                 )
             })
-            .unwrap_or((false, PosterMark::None, false, false));
+            .unwrap_or((false, PosterMark::None, false, false, false));
         // The preview path replaced the disc. Play Trailer stays in the item menu. (Confirmed as
         // the shipped decision by `screens::detail::tests` — see
         // `a_movie_trailer_disc_plays_the_extra_from_the_start` et al., which explicitly assert
@@ -3776,6 +3791,7 @@ impl DetailScreen {
             trailer: false,
             version,
             tracks,
+            playlist,
             alt: self.alt_available(meta),
             mark,
         }
@@ -3916,6 +3932,11 @@ impl DetailScreen {
         match ctl {
             hero::HeroCtl::Play => {
                 self.play_hero(false, fx, meta);
+            }
+            hero::HeroCtl::AddToPlaylist => {
+                if self.hero_set(meta).playlist {
+                    self.content(fx, ContentReq::Panel(ContentPanel::AddToPlaylist));
+                }
             }
             hero::HeroCtl::Restart => {
                 self.play_hero(true, fx, meta);

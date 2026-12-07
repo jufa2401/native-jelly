@@ -42,6 +42,8 @@ pub(crate) const ELEM_MARK_UNWATCHED: u32 = 4;
 pub(crate) const ELEM_TRAILER: u32 = 5;
 pub(crate) const ELEM_VERSION: u32 = 6;
 pub(crate) const ELEM_TRACKS: u32 = 7;
+pub(crate) const ELEM_PLAYLIST: u32 = 8;
+const MAX_CONTROLS: usize = 8;
 
 /// The hero's one focus group. Local to this screen — nothing outside `screens::detail` ever names
 /// it — so, like `screens::profiles`'s `ROSTER_GROUP`/`FOOTER_GROUP`, any small integer would do;
@@ -103,6 +105,7 @@ pub(crate) enum HeroCtl {
     /// the *Audio & Subtitles* pill, present only while the leaf has a track choice to make
     /// (`Detail::has_track_choice`)
     Tracks,
+    AddToPlaylist,
     /// the *Also available* pill, present only while a second pinned source holds this item
     Alt,
     /// the ✓ face of the watched TOGGLE — worn while the item is not watched (part-watched
@@ -121,12 +124,13 @@ impl HeroCtl {
             HeroCtl::Trailer => ELEM_TRAILER,
             HeroCtl::Version => ELEM_VERSION,
             HeroCtl::Tracks => ELEM_TRACKS,
+            HeroCtl::AddToPlaylist => ELEM_PLAYLIST,
             HeroCtl::Alt => ELEM_ALT,
             HeroCtl::MarkWatched => ELEM_MARK_WATCHED,
             HeroCtl::MarkUnwatched => ELEM_MARK_UNWATCHED,
         }
     }
-    /// The inverse of [`elem`](Self::elem) — `None` for any `u32` outside the seven identities
+    /// The inverse of [`elem`](Self::elem) — `None` for any `u32` outside the identities
     /// above, which is every elem a NON-hero group can mint (the completed sections use
     /// their own disjoint range, per the module doc).
     pub(crate) fn of_elem(e: u32) -> Option<Self> {
@@ -136,6 +140,7 @@ impl HeroCtl {
             ELEM_TRAILER => Some(HeroCtl::Trailer),
             ELEM_VERSION => Some(HeroCtl::Version),
             ELEM_TRACKS => Some(HeroCtl::Tracks),
+            ELEM_PLAYLIST => Some(HeroCtl::AddToPlaylist),
             ELEM_ALT => Some(HeroCtl::Alt),
             ELEM_MARK_WATCHED => Some(HeroCtl::MarkWatched),
             ELEM_MARK_UNWATCHED => Some(HeroCtl::MarkUnwatched),
@@ -148,9 +153,7 @@ impl HeroCtl {
     }
 }
 
-/// Which of the conditional controls the row is showing: the four independent bits (restart,
-/// trailer, Version, Also available), plus the item's watch state, which decides which FACE the watched
-/// toggle wears.
+/// The controls offered by the loaded item and the state of its watched toggle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct HeroSet {
     pub(crate) restart: bool,
@@ -158,18 +161,21 @@ pub(crate) struct HeroSet {
     pub(crate) version: bool,
     /// the *Audio & Subtitles* pill
     pub(crate) tracks: bool,
+    pub(crate) playlist: bool,
     pub(crate) alt: bool,
     pub(crate) mark: PosterMark,
 }
 
-/// The row's controls, in drawn order, for a given set. A fixed 7-slot array (Play + Restart +
-/// Trailer + Version + Audio & Subtitles + Alt + one watch face is the widest the row ever gets)
-/// plus a live count, so no per-frame allocation.
-pub(crate) fn hero_ctls(set: HeroSet) -> ([HeroCtl; 7], usize) {
-    let mut v = [HeroCtl::Play; 7];
+/// The row's controls, in drawn order, for a given set. A fixed array plus a live count avoids per-frame allocation.
+pub(crate) fn hero_ctls(set: HeroSet) -> ([HeroCtl; MAX_CONTROLS], usize) {
+    let mut v = [HeroCtl::Play; MAX_CONTROLS];
     let mut n = 1;
     if set.restart {
         v[n] = HeroCtl::Restart;
+        n += 1;
+    }
+    if set.playlist {
+        v[n] = HeroCtl::AddToPlaylist;
         n += 1;
     }
     if set.trailer {
@@ -226,12 +232,12 @@ pub(crate) fn focusable(ctl: HeroCtl, full_trailer: bool) -> bool {
 /// presentation mode. Every call site that enumerates the row for focus/hit-testing extent must go
 /// through this rather than `hero_ctls` directly, or the two can disagree about which controls
 /// exist right now.
-pub(crate) fn visible_ctls(set: HeroSet, full_trailer: bool) -> ([HeroCtl; 7], usize) {
+pub(crate) fn visible_ctls(set: HeroSet, full_trailer: bool) -> ([HeroCtl; MAX_CONTROLS], usize) {
     let (all, n) = hero_ctls(set);
     if !full_trailer {
         return (all, n);
     }
-    let mut v = [HeroCtl::Play; 7];
+    let mut v = [HeroCtl::Play; MAX_CONTROLS];
     let mut count = 0;
     for &c in &all[..n] {
         if focusable(c, full_trailer) {
@@ -402,6 +408,7 @@ pub(crate) struct HeroWidths {
     pub(crate) pill: f32,
     pub(crate) version: f32,
     pub(crate) tracks: f32,
+    pub(crate) playlist: f32,
     pub(crate) alt: f32,
     /// the three discs, in [`disc_verb`]'s slot order, each already unfurled
     pub(crate) disc: [f32; 3],
@@ -418,6 +425,7 @@ pub(crate) fn hero_btn_rect_at(set: HeroSet, i: usize, y: f32, cw: HeroWidths) -
             HeroCtl::Play => cw.pill,
             HeroCtl::Version => cw.version,
             HeroCtl::Tracks => cw.tracks,
+            HeroCtl::AddToPlaylist => cw.playlist,
             HeroCtl::Alt => cw.alt,
             HeroCtl::Restart => cw.disc[0],
             HeroCtl::Trailer => cw.disc[1],
@@ -438,61 +446,14 @@ pub(crate) fn hero_btn_rect_at(set: HeroSet, i: usize, y: f32, cw: HeroWidths) -
 /// control of the trial layout must still sit at or before [`FACTS_R`] — otherwise every disc
 /// remains a circle. Three discs can unfurl at once (Restart + Trailer + Watch), so a pair-wide
 /// budget is not enough: two extras that each fit can still push Watch across the People column.
-pub(crate) fn disc_caps(
-    measure: &dyn Measure,
+fn disc_caps(
     set: HeroSet,
-    unfurl: [f32; 3],
-    named_show: bool,
-) -> [f32; 3] {
-    let (v, n) = hero_ctls(set);
-    let mut label_w = [0.0f32; 3];
-    for &c in &v[..n] {
-        if let Some((slot, label)) = disc_verb(c, named_show) {
-            label_w[slot] = measure.width(label, theme::size::BODY, true);
-        }
-    }
-    disc_caps_with(
-        set,
-        hero_pill_w(measure, set.restart),
-        alt_pill_w(measure),
-        version_pill_w(measure),
-        tracks_pill_w(measure),
-        unfurl,
-        label_w,
-    )
-}
-
-/// [`disc_caps_with`] for a row without the *Audio & Subtitles* pill.
-#[cfg(test)]
-pub(super) fn disc_caps_at(
-    set: HeroSet,
-    pill: f32,
-    alt: f32,
-    version: f32,
-    unfurl: [f32; 3],
-    label_w: [f32; 3],
-) -> [f32; 3] {
-    disc_caps_with(set, pill, alt, version, 0.0, unfurl, label_w)
-}
-
-pub(super) fn disc_caps_with(
-    set: HeroSet,
-    pill: f32,
-    alt: f32,
-    version: f32,
-    tracks: f32,
+    closed: HeroWidths,
     unfurl: [f32; 3],
     label_w: [f32; 3],
 ) -> [f32; 3] {
     let (_, n) = hero_ctls(set);
-    let closed = HeroWidths {
-        pill,
-        version,
-        tracks,
-        alt,
-        disc: [CD; 3],
-    };
-    let last = hero_btn_rect_at(set, n.saturating_sub(1), 0.0, closed);
+    let last = hero_btn_rect_at(set, n - 1, 0.0, closed);
     let budget = CircleButton::label_budget(CD, FACTS_R - (last.x + last.w));
     if label_w.iter().copied().fold(0.0f32, f32::max) > budget {
         return [CD; 3];
@@ -506,18 +467,18 @@ pub(super) fn disc_caps_with(
         set,
         n.saturating_sub(1),
         0.0,
-        HeroWidths {
-            pill,
-            version,
-            tracks,
-            alt,
-            disc: open,
-        },
+        HeroWidths { disc: open, ..closed },
     );
     if last_open.x + last_open.w > FACTS_R + 0.01 {
         return [CD; 3];
     }
     open
+}
+
+#[cfg(test)]
+pub(super) fn disc_caps_at(set: HeroSet, pill: f32, alt: f32, version: f32, unfurl: [f32; 3], labels: [f32; 3]) -> [f32; 3] {
+    let closed = HeroWidths { pill, alt, version, tracks: 0.0, playlist: CD, disc: [CD; 3] };
+    disc_caps(set, closed, unfurl, labels)
 }
 
 /// The live widths, combining [`hero_pill_w`]/[`alt_pill_w`]/[`disc_caps`] — the one function
@@ -530,13 +491,31 @@ pub(crate) fn hero_widths(
     unfurl: [f32; 3],
     named_show: bool,
 ) -> HeroWidths {
-    HeroWidths {
+    let mut widths = HeroWidths {
         pill: hero_pill_w(measure, has_restart),
         version: version_pill_w(measure),
         tracks: tracks_pill_w(measure),
+        playlist: CD,
         alt: alt_pill_w(measure),
-        disc: disc_caps(measure, set, unfurl, named_show),
+        disc: [CD; 3],
+    };
+    let (controls, n) = hero_ctls(set);
+    if set.playlist {
+        let label = nj_platform::i18n::msg::jellyfin_playlist_add_c();
+        let full = pill_w(measure, label, theme::size::BODY, true, false);
+        let last = hero_btn_rect_at(set, n - 1, 0.0, widths);
+        if last.x + last.w + full - CD <= FACTS_R {
+            widths.playlist = full;
+        }
     }
+    let mut labels = [0.0; 3];
+    for &ctl in &controls[..n] {
+        if let Some((slot, label)) = disc_verb(ctl, named_show) {
+            labels[slot] = measure.width(label, theme::size::BODY, true);
+        }
+    }
+    widths.disc = disc_caps(set, widths, unfurl, labels);
+    widths
 }
 
 pub(crate) fn hero_credit(d: &Detail) -> Option<(&'static str, Vec<&str>)> {
@@ -906,6 +885,7 @@ mod tests {
             trailer,
             version: false,
             tracks: false,
+            playlist: false,
             alt,
             mark,
         }
@@ -1090,6 +1070,7 @@ mod tests {
             pill: 200.0,
             version: 0.0,
             tracks: 0.0,
+            playlist: CD,
             alt: 260.0,
             disc: [CD, CD, CD],
         };
@@ -1320,6 +1301,7 @@ mod tests {
             trailer: false,
             version: false,
             tracks: false,
+            playlist: false,
             alt: false,
             mark: PosterMark::Watched,
         };
@@ -1337,6 +1319,7 @@ mod tests {
             trailer: false,
             version: false,
             tracks: false,
+            playlist: false,
             alt: false,
             mark: PosterMark::None,
         };
@@ -1361,6 +1344,7 @@ mod tests {
                         trailer,
                         version: false,
                         tracks,
+                        playlist: false,
                         alt,
                         mark: PosterMark::InProgress,
                     };
@@ -1486,6 +1470,7 @@ mod tests {
             trailer: false,
             version: false,
             tracks: false,
+            playlist: false,
             alt: false,
             mark: PosterMark::None,
         };
@@ -1494,6 +1479,7 @@ mod tests {
             trailer: false,
             version: false,
             tracks: false,
+            playlist: false,
             alt: true,
             mark: PosterMark::None,
         };
@@ -1509,6 +1495,7 @@ mod tests {
             trailer: false,
             version: false,
             tracks: false,
+            playlist: false,
             alt: true,
             mark: PosterMark::None,
         };
@@ -1516,6 +1503,7 @@ mod tests {
             pill: 210.0,
             version: 0.0,
             tracks: 0.0,
+            playlist: CD,
             alt: 300.0,
             disc: [90.0, 120.0, 120.0],
         };
@@ -1567,6 +1555,7 @@ mod tests {
                                             pill: PW + 62.0,
                                             version: 0.0,
                                             tracks: 0.0,
+                                            playlist: CD,
                                             alt: 340.0,
                                             disc,
                                         },
@@ -1591,10 +1580,11 @@ mod tests {
             trailer: true,
             version: false,
             tracks: false,
+            playlist: false,
             alt: true,
             mark: PosterMark::Watched,
         };
-        let caps = disc_caps(&measure, wide, [1.0, 1.0, 1.0], true);
+        let caps = hero_widths(&measure, wide, wide.restart, [1.0, 1.0, 1.0], true).disc;
         let (_, n) = hero_ctls(wide);
         let last = hero_btn_rect_at(
             wide,
@@ -1604,6 +1594,7 @@ mod tests {
                 pill: hero_pill_w(&measure, true),
                 version: 0.0,
                 tracks: 0.0,
+                playlist: CD,
                 alt: alt_pill_w(&measure),
                 disc: caps,
             },
@@ -1618,12 +1609,24 @@ mod tests {
             trailer: true,
             version: false,
             tracks: false,
+            playlist: false,
             alt: false,
             mark: PosterMark::Watched,
         };
-        let caps = disc_caps(&measure, roomy, [1.0, 1.0, 1.0], false);
+        let caps = hero_widths(&measure, roomy, roomy.restart, [1.0, 1.0, 1.0], false).disc;
         assert!(caps[1] > CD, "Trailer unfurls when the row has room");
         assert!(caps[2] > CD, "Watch unfurls when the row has room");
+    }
+
+    #[test]
+    fn the_playlist_label_fits_the_normal_movie_row_and_compacts_under_pressure() {
+        let set = HeroSet { tracks: true, playlist: true, ..Default::default() };
+        let widths = hero_widths(&crate::ui::fixture::FixtureMeasure, set, false, [0.0; 3], false);
+        let index = index_of(set, HeroCtl::AddToPlaylist).unwrap();
+        assert!(hero_btn_rect_at(set, index, 0.0, widths).w > CD);
+        assert_eq!(HeroCtl::of_elem(ELEM_PLAYLIST), Some(HeroCtl::AddToPlaylist));
+        let widths = hero_widths(&HugeMeasure, set, false, [0.0; 3], false);
+        assert_eq!(hero_btn_rect_at(set, index, 0.0, widths).w, CD);
     }
 
     struct HugeMeasure;
@@ -1646,10 +1649,11 @@ mod tests {
             trailer: true,
             version: false,
             tracks: false,
+            playlist: false,
             alt: true,
             mark: PosterMark::Watched,
         };
-        assert_eq!(disc_caps(&HugeMeasure, set, [1.0, 1.0, 1.0], true), [CD; 3]);
+        assert_eq!(hero_widths(&HugeMeasure, set, set.restart, [1.0, 1.0, 1.0], true).disc, [CD; 3]);
     }
 
     #[test]
@@ -1687,6 +1691,7 @@ mod tests {
             trailer: true,
             version: false,
             tracks: false,
+            playlist: false,
             alt: true,
             mark: PosterMark::InProgress,
         };
@@ -1699,6 +1704,7 @@ mod tests {
                 pill: PW + 62.0,
                 version: 0.0,
                 tracks: 0.0,
+                playlist: CD,
                 alt: 340.0,
                 disc: [CD; 3],
             },

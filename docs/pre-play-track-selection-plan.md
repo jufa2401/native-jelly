@@ -6,7 +6,7 @@ Status: **v1 built** (2026-10-09) for movie and episode pages; show pages (§7) 
 **What v1 settled** (§3's open decisions and where the build differs from §4):
 
 - **Placement — option A.** One *Audio & Subtitles* pill after *Version*, shown while
-  `Detail::has_track_choice` (a file of its own, and more than one audio track or any subtitle).
+  `Detail::has_track_choice` (a file with tracks to choose, or a Jellyfin video that can search for subtitles).
   The hero facts line does not carry a track summary; the popover's ticks are the read-out.
 - **One list, two sections** (Audio, Subtitles) in the *Version* surface's popover
   (`screens/track_choice.rs`), not two tabs. Each section opens with **Automatic**, which leaves

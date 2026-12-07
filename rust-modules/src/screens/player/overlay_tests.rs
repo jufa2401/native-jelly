@@ -1007,7 +1007,7 @@ fn the_player_panels_dim_through_the_container_from_the_playing_items_corners() 
     let corners = [[0.1, 0.5, 0.2], [0.2, 0.4, 0.1], [0.6, 0.2, 0.1], [0.1, 0.1, 0.4]];
     let mut store = crate::stores::metadata::MetadataStore::default();
     assert!(store.run(crate::stores::metadata::MetadataCmd::InstallPlaying(Some(crate::metadata::PlayingItem {
-        sid: crate::catalog::ServerId::from_raw(0), rk: "rk".into(), audio: Vec::new(), subs: Vec::new(),
+        sid: crate::catalog::ServerId::from_raw(0), rk: "rk".into(), part: String::new(), audio: Vec::new(), subs: Vec::new(),
         video_fps: 0.0, width: 0, height: 0, bitrate: 0, dovi: Default::default(),
         markers: Vec::new(), chapters: Vec::new(), blur: Some(corners),
     }))));

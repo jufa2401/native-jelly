@@ -22,6 +22,10 @@ bounded optional-image work. It does not download or parse a Plex BIF. Missing t
 ordinary seeking. See [Jellyfin trickplay](jellyfin-trickplay.md) for the implementation contract;
 hardware acceptance is recorded separately when completed.
 
+The playlist and subtitle-search findings also describe the earlier Plex client. Native Jelly
+now edits custom video playlists through Jellyfin and can download subtitles through the
+server's configured providers from the title page or player.
+
 ## Parity means the capability, never the presentation
 
 The reference clients put nearly every action behind a **full-screen modal sheet** — a title, a
@@ -1697,6 +1701,7 @@ player, transport and tracks auditors, and is counted once in the themes above.
   *Verified:* CONFIRMED, with a line-number correction. In the current working tree the calls are rust-modules/src/app.rs:2436 `crate::ui::player_hud::draw_subtitle_bitmap();` (no argument) versus app.rs:2438 `draw_subtitles(hud_up || matches!(route, Route::Player { overlay: Overlay::Menu }))` — the auditor cited 2430/2432, which is stale by six lines. `draw_subtitle_bitmap` (player_hud.rs:109-139) takes no hud_up parameter and composites at the cue's own y (player_hud.rs:128/135). Note the text path also lifts for an open TRACK MENU, not just the HUD, so a fix should pass the same expression, not just hud_
 
 - **No subtitle search/download, and the detail page lists audio languages but not subtitle languages** — `polish` / `medium`
+  **Jellyfin update.** The subtitle search gap described in the original audit below is resolved. Open *Download subtitles* in the detail track chooser or the player's subtitle menu to search the server's configured providers.
   Two smaller reference-parity items. Plex servers expose an agent-backed subtitle search (the item's "Search subtitles" flow) which several Plex clients surface; we have no path to acquire a subtitle that is not already on disk, which compounds the sidecar gap above. Separately, the detail page's About block enumerates the audio languages and codecs but never the subtitle languages, so the pre-play page cannot answer "does this have Russian subs?" — the CC/SDH badges only say that SOME subtitle exists.
   *Where:* rust-modules/src/plex/library.rs (a subtitle-search + apply client method) and rust-modules/src/ui/detail.rs:1446-1467 (a Subtitles row beside the Audio one — data already present).
   *Device:* The About-block row is free (data already parsed, main thread). A subtitle search is a PMS agent operation whose response times are long and unbounded — it must run on a task::spawn_small worker with the house mailbox idiom, never on the SDL loop, and the downloaded result lands as a sidecar, so it is blocked behind the sidecar-rendering gap above.

@@ -19,7 +19,7 @@ use crate::ui::{Rect, Spring};
 
 use super::identity::KeyRegistry;
 use super::layout::{
-    GridBand, Layout, CONTENT_TOP, GRID_RIGHT, MAX_GRID_BANDS,
+    GridBand, Layout, GRID_RIGHT, MAX_GRID_BANDS,
 };
 use crate::ui::poster_grid::GridBands;
 
@@ -582,7 +582,7 @@ impl<H: LibraryLike> Focusable<H> for GridPart {
         Some(Placed {
             rect,
             rest_rect,
-            clip: Rect::new(MARGIN_X - 32.0, CONTENT_TOP, GRID_RIGHT - MARGIN_X + 32.0, SCR_H - CONTENT_TOP),
+            clip: Rect::new(MARGIN_X - 32.0, self.layout.grid_clip_top(), GRID_RIGHT - MARGIN_X + 32.0, SCR_H - self.layout.grid_clip_top()),
             index: Some(index as u32),
         })
     }
@@ -630,6 +630,8 @@ impl<H: LibraryLike> Part<H> for GridPart {
     }
 
     fn draw(&mut self, f: &mut crate::ui::screen::DrawFrame<'_, '_, H>, _rect: Rect) {
+        let top = self.layout.grid_clip_top();
+        let _clip = f.clip(f.painter, Rect::new(0.0, top, crate::ui::consts::SCR_W, SCR_H - top));
         let view = H::listing(f.cx);
         let focus = f.focus.current.filter(|key| key.entry == self.entry);
         let (lo, hi) = self.visible_window();

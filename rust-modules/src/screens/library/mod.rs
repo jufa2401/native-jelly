@@ -558,7 +558,7 @@ impl LibraryScreen {
             row.elems.contains(&key.elem) || row.heading_elem() == Some(key.elem)) {
             Some(self.target_layout.shelf_reveal(index))
         } else if matches!(key.elem, TYPE | SORT | FILTER) {
-            Some(self.target_layout.grid_block_top().clamp(0.0, self.target_layout.max_scroll()))
+            Some(self.scroll_target.max(self.target_layout.grid_block_top()).clamp(0.0, self.target_layout.max_scroll()))
         } else if self.libraries.iter().any(|(elem, _)| *elem == key.elem) || key.elem == RETRY {
             Some(0.0)
         } else { None };
@@ -698,14 +698,8 @@ impl LibraryScreen {
             return Handled::Yes;
         }
         let strip = crate::ui::dispatch::STRIP_BASE;
-        let req = match elem.checked_sub(strip) {
-            Some(0) => Some(LibraryReq::Tab(HomeTab::Home)),
-            Some(1) => Some(LibraryReq::Tab(HomeTab::Movies)),
-            Some(2) => Some(LibraryReq::Tab(HomeTab::Shows)),
-            Some(3) => Some(LibraryReq::Tab(HomeTab::Search)),
-            Some(4) => Some(LibraryReq::Account),
-            _ => None,
-        };
+        let req = if elem == strip + 4 { Some(LibraryReq::Account) }
+            else { HomeTab::from_strip_elem(elem).map(LibraryReq::Tab) };
         if let Some(req) = req { fx.push(Fx::App(AppFx::Library(req))); return Handled::Yes; }
         if elem == RETRY && self.readout == Readout::Failed
             && super::plaintext_question::asks(self.plaintext.verdict())
@@ -1167,7 +1161,10 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
             out.push(shelf);
         }
         if self.layout.grid_head {
-            out.push(row_group(self.toolbar, self.toolbar_elems().len(), self.toolbar_chip_rect(self.toolbar_elems()[0], cx, At::SpringTarget), ElemKind::Control));
+            let mut toolbar = row_group(self.toolbar, self.toolbar_elems().len(),
+                self.toolbar_chip_rect(self.toolbar_elems()[0], cx, At::SpringTarget), ElemKind::Control);
+            if self.at_grid_left(cx) { toolbar.seat = Seat::Projected; }
+            out.push(toolbar);
         }
         if self.readout == Readout::Failed {
             if let Some(rect) = self.status_rect(cx) {
@@ -1237,6 +1234,14 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
     }
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
         if let Some(key) = self.plaintext_alert.seat(group, self.entry) { return key; }
+        if group == self.toolbar && self.at_grid_left(cx) {
+            return self.key(if self.listed.filters() { FILTER } else { SORT });
+        }
+        if group == self.pair.groups_config().detail && self.scroll_target > self.target_layout.row_reveal(0) + 0.5
+            && cx.focus.current.is_some_and(|k| k.entry == self.entry && self.toolbar_elems().contains(&k.elem)) {
+            if let Some(elem) = cx.focus.remembered(group).filter(|elem| self.pair.detail.place(elem, cx, At::SpringTarget)
+                .is_some_and(|p| p.rect.intersect(p.clip).h > 0.0)) { return self.key(elem); }
+        }
         if group == self.pair.groups_config().detail || group == self.pair.groups_config().master { return self.pair.seat(group, from, cx); }
         let elems = self.row_elems(Some(group));
         let elem = elems.iter().filter_map(|elem| self.place(elem, cx, At::SpringTarget)
@@ -1248,6 +1253,13 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
 }
 
 impl LibraryScreen {
+    fn at_grid_left<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> bool {
+        self.scroll_target > self.target_layout.row_reveal(0) + 0.5
+            && cx.focus.current.filter(|key| key.entry == self.entry)
+            .and_then(|key| self.pair.detail.index_of(key.elem))
+            .is_some_and(|index| index % self.target_layout.cols() == 0)
+    }
+
     fn row_elems(&self, group: Option<GroupId>) -> Vec<u32> {
         match group {
             Some(LIBRARY_GROUP) => self.libraries.iter().map(|(elem, _)| *elem).collect(),
@@ -1355,6 +1367,7 @@ impl<H: LibraryLike> Screen<H> for LibraryScreen {
             out.push(Link { from: pair[1], dir: Dir::Up, to: pair[0] });
         }
         self.pair.links(out);
+        if self.layout.grid_head { out.push(Link { from: self.pair.groups_config().detail, dir: Dir::Left, to: self.toolbar }); }
         out.push(Link { from: self.toolbar, dir: Dir::Right, to: self.pair.groups_config().master });
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
