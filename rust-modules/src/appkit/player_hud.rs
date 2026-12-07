@@ -1645,6 +1645,9 @@ pub(crate) struct Playbar {
     pub(crate) mark: TransportMark,
     /// drives the inline spinner's rotation
     pub(crate) now: u32,
+    /// A Live TV channel ([`crate::route::is_live`]): no duration and nothing to seek, so the bar
+    /// stands full at the live edge and the clocks give way to a LIVE label.
+    pub(crate) live_edge: bool,
 }
 
 impl Playbar {
@@ -1685,6 +1688,7 @@ impl Playbar {
             knob,
             mark: transport_mark(paused, busy, scrub >= 0, dispos, livepos, since_play_ms),
             now,
+            live_edge: crate::route::is_live(ps),
         }
     }
 }
@@ -1703,7 +1707,9 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
     let dispos = bar.pos_ns;
     let dur = bar.dur_ns;
     let now = bar.now;
-    let frac = if dur > 0 {
+    let frac = if bar.live_edge {
+        1.0
+    } else if dur > 0 {
         (dispos as f64 / dur as f64).clamp(0.0, 1.0)
     } else {
         0.0
@@ -1756,17 +1762,27 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
     // elapsed under the playhead (':' centered on the knob, clamped to the bar); remaining at the
     // right — hidden once the moving elapsed label would overlap it (near the end of the movie).
     let ty = sy + 30.0;
-    let (el_l, el_r) = draw_clock(
-        p,
-        &fmt_time(dispos, false),
-        hx,
-        ty,
-        theme::size::CAPTION,
-        white,
-        sx,
-        sx + sw,
-        measure,
-    );
+    let (el_l, el_r) = if bar.live_edge {
+        // A live stream's position is only how long this tuner has been open, and it has no
+        // remaining time: the label says where the playhead is instead.
+        let label = nj_platform::i18n::msg::widgets_player_live();
+        if let Ok(cs) = CString::new(label) {
+            p.text(cs.as_ptr(), sx, ty, theme::size::CAPTION, white, 0, 1);
+        }
+        (sx, sx + measure.width_str(label, theme::size::CAPTION, true))
+    } else {
+        draw_clock(
+            p,
+            &fmt_time(dispos, false),
+            hx,
+            ty,
+            theme::size::CAPTION,
+            white,
+            sx,
+            sx + sw,
+            measure,
+        )
+    };
     let rem = fmt_time(dur - dispos, true);
     // MEASURE the label, never estimate it. `chars * CAPTION * 0.52` was an Arial-calibrated
     // constant guarding a real behaviour — the remaining clock hides before the moving elapsed
@@ -1783,7 +1799,7 @@ pub(crate) fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn nj_machine::m
         .collect();
     let rem_w = measure.width_str(&rem_tmpl, theme::size::CAPTION, true);
     let rem_l = sx + sw - rem_w;
-    let rem_shown = el_r + 20.0 < rem_l;
+    let rem_shown = !bar.live_edge && el_r + 20.0 < rem_l;
     if rem_shown {
         if let Ok(cs) = CString::new(rem.as_str()) {
             p.text(cs.as_ptr(), sx + sw, ty, theme::size::CAPTION, dim, 2, 0);

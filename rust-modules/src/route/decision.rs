@@ -6346,6 +6346,12 @@ pub(crate) fn play_pending() -> bool {
     PLAY_BUSY.load(Ordering::SeqCst)
 }
 
+/// This session plays a Live TV channel ([`crate::jf::convert::is_live_part`]): an endless stream
+/// with no duration, always at its live edge, which nothing can seek.
+pub(crate) fn is_live(ps: &PlaybackSession) -> bool {
+    ps.request.as_ref().is_some_and(|r| crate::jf::convert::is_live_part(&r.part))
+}
+
 /// This session is a hero preview. The route backstop must not steal it onto the player.
 pub(crate) fn is_preview(ps: &PlaybackSession) -> bool {
     ps.preview

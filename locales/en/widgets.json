@@ -1009,5 +1009,13 @@
   "widgets.failure.change_quality": {
     "value": "Change quality",
     "description": "Failed-playback button: opens the quality ladder; picking a rung retries at it."
+  },
+  "widgets.player.live": {
+    "value": "LIVE",
+    "description": "Shown in place of the playback clock while a Live TV channel plays: the stream has no duration and is always at its live edge."
+  },
+  "widgets.player.live_tv": {
+    "value": "Live TV",
+    "description": "Context line above a Live TV channel's name in the player, followed by the programme on air when the guide has one."
   }
 }

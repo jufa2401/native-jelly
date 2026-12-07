@@ -299,8 +299,13 @@ pub(super) trait PlaybackResources {
 
 /// The HUD's context line for a catalog movie, `"2019 · PG-13 · 2h 15m"` — what
 /// `route::request_play_movie` takes as its `ctx`. Formatted here rather than in `route` because
-/// the runtime is `ui::fmt`'s and `route` may not name `ui`.
+/// the runtime is `ui::fmt`'s and `route` may not name `ui`. A Live TV channel has no year, rating
+/// or runtime: its line is `"Live TV · <the programme on air>"`, or `"Live TV"` with no guide.
 pub(crate) fn movie_ctx(m: &crate::catalog_fetch::PmsMovie) -> String {
+    if m.kind == crate::catalog_fetch::KIND_CHANNEL {
+        let live = nj_platform::i18n::msg::widgets_player_live_tv();
+        return if m.summary.is_empty() { live.to_string() } else { format!("{live} \u{b7} {}", m.summary) };
+    }
     let rating = if m.rating.is_empty() { "NR" } else { &m.rating };
     format!(
         "{} \u{b7} {} \u{b7} {}",
@@ -1706,5 +1711,23 @@ mod player_return_tests {
             assert!(matches!(p.top(), AppArg::Home));
         }
         crate::catalog::reset_servers_for_test();
+    }
+}
+
+#[cfg(test)]
+mod context_line_tests {
+    use super::movie_ctx;
+    use crate::catalog_fetch::{PmsMovie, KIND_CHANNEL};
+
+    /// A film's line is its year, rating and runtime; a Live TV channel has none of the three and
+    /// was drawn as `"0 · NR · 0m"`. It reads as Live TV, with the programme on air when the guide
+    /// has one.
+    #[test]
+    fn a_channel_reads_as_live_tv_with_the_programme_on_air() {
+        let channel = |summary: &str| PmsMovie { kind: KIND_CHANNEL, title: "NJ Test One".into(), summary: summary.into(), ..Default::default() };
+        assert_eq!(movie_ctx(&channel("Test Card Hour")), "Live TV \u{b7} Test Card Hour");
+        assert_eq!(movie_ctx(&channel("")), "Live TV");
+        let film = PmsMovie { year: 2019, rating: "PG-13".into(), dur_ns: 8_100_000_000_000, ..Default::default() };
+        assert!(movie_ctx(&film).starts_with("2019 \u{b7} PG-13 \u{b7} "), "{}", movie_ctx(&film));
     }
 }

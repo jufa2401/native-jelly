@@ -421,3 +421,27 @@ fn a_play_request_clears_a_stale_finished_flag() {
     assert!(!play_pending());
     reset_session(&mut ps);
 }
+
+/// **Only a Live TV channel's session is live.** The transport draws a live one full at the live
+/// edge, with a LIVE label for its clocks (`appkit::player_hud::Playbar::live_edge`); a film is not.
+#[test]
+fn a_channel_part_makes_the_session_live() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = nj_base::testlock::serial();
+    assert!(!crate::route::is_live(&ps), "nothing requested");
+    let request = |part: String| PlaybackRequest {
+        sid: ServerId::from_raw(0),
+        rk: "1".into(),
+        part,
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: "NJ Test One".into(),
+        ctx: String::new(),
+        preview: false,
+        tracks: None,
+    };
+    ps.request = Some(request(crate::jf::convert::live_part("b963cb586628f3ccfd11cad3df04d119")));
+    assert!(crate::route::is_live(&ps));
+    ps.request = Some(request("/library/parts/1/file.mkv".into()));
+    assert!(!crate::route::is_live(&ps));
+}
