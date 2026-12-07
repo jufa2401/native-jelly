@@ -141,6 +141,8 @@ pub(crate) enum Screen {
     Person,
     Collection,
     Search,
+    Playlists,
+    LiveTv,
     /// `overlay` is the same word the heartbeat prints after `overlay=`, supplied by `app.rs` from
     /// its own exhaustive match on the private `Overlay` enum.
     Player {
@@ -267,7 +269,7 @@ fn push_fields(ps: &crate::route::PlaybackSession, s: &mut String, screen: Scree
         // Owned like Library/Detail/Person: the content string is built generically by the
         // caller (`super::bridge::content_probe`, from the mounted `SearchScreen`'s own
         // `LogicalState::probe` output), not read off a legacy global here.
-        Screen::Search => s.push_str(content),
+        Screen::Search | Screen::Playlists | Screen::LiveTv => s.push_str(content),
         // The panels' own fields ride on `content`, for the same reason Library's, Detail's and
         // Search's do: since restructure phase 9 each is the state of a MOUNTED INSTANCE
         // (`screens::player::overlay`), and this module cannot reach into the container — the

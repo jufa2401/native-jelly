@@ -918,3 +918,55 @@ fn irap_class_a_cra_au_is_a_keyframe_with_parameter_sets() {
     let (class, _) = to_annexb_class(&avcc(&[&hevc_nal(35), &hevc_nal(39), &cra]), true, &[]);
     assert_eq!(class, Keyframe::HevcIrapNotIdr(21));
 }
+
+/// **An MPEG-TS H.264 stream is Annex-B, and the progressive demuxer must feed it whole** (a Live
+/// TV channel, 2026-12-07). Its codec parameters carry no avcC record, and the framing taken from
+/// them read every packet as length-prefixed: the leading `00 00 00 01` was a "length" of one, so
+/// each access unit reached the decoder as the five bytes of its delimiter and the channel sat on
+/// *Connecting…* forever. The access unit below is what Jellyfin serves for an M3U tuner channel:
+/// delimiter, SPS, PPS, IDR, the IDR behind a three-byte start code.
+#[test]
+fn an_annex_b_access_unit_with_no_avcc_record_is_fed_whole() {
+    let au: Vec<u8> = [
+        &[0u8, 0, 0, 1, 0x09, 0xF0][..],
+        &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F, 0xAC][..],
+        &[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80][..],
+        &[0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x33][..],
+    ]
+    .concat();
+    let (param, framing) = unsafe { parse_extradata(std::ptr::null(), 0, false) };
+    assert_eq!(framing, NalFraming::AnnexB, "no avcC record: the packets carry start codes");
+    let mut out = Vec::new();
+    let key = unsafe { packet_to_annexb(au.as_ptr(), au.len(), framing, false, &mut DvP7Conversion::default(), true, &param, &mut out) };
+    assert!(key.is_key(), "the IDR makes it a keyframe");
+    let want: Vec<u8> = [
+        &[0u8, 0, 0, 1, 0x09, 0xF0][..],
+        &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F, 0xAC][..],
+        &[0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80][..],
+        &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x33][..],
+    ]
+    .concat();
+    assert_eq!(out, want, "every NAL reaches the decoder, each behind a four-byte start code");
+}
+
+/// An avcC record still means length-prefixed packets, of its own width; extradata that is itself
+/// Annex-B (what libavformat's parser extracts from an MPEG-TS stream) means Annex-B packets, and
+/// its parameter sets are kept for a keyframe that does not repeat them, the delimiter dropped.
+#[test]
+fn the_codec_parameters_name_the_packets_framing() {
+    // avcC: version 1, profile/compat/level, 0xFF (4-byte lengths), one SPS, one PPS.
+    let avcc_record = [1u8, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0x64, 1, 0, 2, 0x68, 0xEE];
+    let (param, framing) = unsafe { parse_extradata(avcc_record.as_ptr(), avcc_record.len(), false) };
+    assert_eq!(framing, NalFraming::Length(4));
+    assert_eq!(param, [0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68, 0xEE]);
+    let annexb = [0u8, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0x64, 0x00, 0, 0, 1, 0x68, 0xEE];
+    let (param, framing) = unsafe { parse_extradata(annexb.as_ptr(), annexb.len(), false) };
+    assert_eq!(framing, NalFraming::AnnexB);
+    assert_eq!(param, [0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68, 0xEE], "SPS and PPS, the delimiter and padding dropped");
+    // A bare P-slice behind it is fed whole and is no keyframe.
+    let mut out = Vec::new();
+    let p = [0u8, 0, 1, 0x41, 0x9A, 0x02];
+    let key = unsafe { packet_to_annexb(p.as_ptr(), p.len(), framing, false, &mut DvP7Conversion::default(), false, &param, &mut out) };
+    assert!(!key.is_key());
+    assert_eq!(out, [0, 0, 0, 1, 0x41, 0x9A, 0x02]);
+}

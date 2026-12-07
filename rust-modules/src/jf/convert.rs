@@ -124,7 +124,7 @@ pub fn iso_to_unix(s: &str) -> i64 {
 }
 
 /// ISO 639-2 (bibliographic or terminology) → (ISO 639-1, English name).
-fn language(code: &str) -> Option<(&'static str, &'static str)> {
+pub(super) fn language(code: &str) -> Option<(&'static str, &'static str)> {
     const T: &[(&str, &str, &str, &str)] = &[
         ("eng", "eng", "en", "English"), ("fre", "fra", "fr", "French"), ("ger", "deu", "de", "German"),
         ("spa", "spa", "es", "Spanish"), ("ita", "ita", "it", "Italian"), ("por", "por", "pt", "Portuguese"),
@@ -298,6 +298,20 @@ pub fn is_live_part(part: &str) -> bool {
 }
 
 const LIVE_PART: &str = "/LiveTv/Channels/";
+
+/// The queue kind of a Live TV channel ([`channel`]): CH▲ / CH▼ tune its queue neighbours.
+pub const CHANNEL_KIND: &str = "channel";
+
+/// A Live TV channel as a play-queue row: its kind is [`CHANNEL_KIND`], its one part is the
+/// channel's [`live_part`] (the media sources a channel lists are its tuner's, not what this
+/// client plays), and its summary is the programme on air.
+pub fn channel(it: &BaseItemDto) -> Metadata {
+    let mut m = item(it, 0);
+    m.kind = CHANNEL_KIND.into();
+    m.summary = it.current_program.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+    m.media = vec![Media { part: vec![MediaPart { key: live_part(&it.id), ..Default::default() }], ..Default::default() }];
+    m
+}
 
 /// The media source a [`part_key`] names — the version a playback of that part asks for.
 pub fn media_source_id(part_key: &str) -> Option<&str> {

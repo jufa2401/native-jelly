@@ -21,7 +21,7 @@
 
 use std::os::raw::c_int;
 
-use crate::catalog_fetch::{PmsMovie, KIND_COLLECTION};
+use crate::catalog_fetch::{PmsMovie, KIND_CHANNEL, KIND_COLLECTION};
 use crate::ui::tile::{Resume, TileFacts, TileKind};
 
 /// What `ui` reads of `m`. The result borrows from the row for `'a`, and carries the row's address
@@ -71,6 +71,7 @@ fn kind_of(kind: c_int) -> TileKind {
         2 => TileKind::Season,
         3 => TileKind::Episode,
         KIND_COLLECTION => TileKind::Collection,
+        KIND_CHANNEL => TileKind::Channel,
         _ => TileKind::Other,
     }
 }
@@ -79,6 +80,12 @@ fn kind_of(kind: c_int) -> TileKind {
 mod tests {
     use super::*;
     use crate::ui::widgets::{poster_mark, row_watch_state, PosterMark};
+
+    #[test]
+    fn a_channel_row_is_a_channel_tile() {
+        let m = PmsMovie { kind: crate::catalog_fetch::KIND_CHANNEL, ..Default::default() };
+        assert_eq!(of(&m).kind, TileKind::Channel);
+    }
 
     /// A MOVIE row at a given watched state. `dur_ns` is 100 min, so `resume_ms` reads as a
     /// percentage of the way in. For a LEAF the two flags really are each other's negation.

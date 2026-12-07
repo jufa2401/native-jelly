@@ -308,6 +308,12 @@ pub(crate) struct ProfileAsk {
     /// Offer a conversion the bitmap formats as `Embed`. Withdrawn only to ask again for a text
     /// track the server answered as an embedded bitmap ([`Reask::Sidecar`]).
     pub embed_bitmap: bool,
+    /// A Live TV channel. Its progressive conversion is asked as MPEG-TS, not Matroska: for an
+    /// open live stream Jellyfin 12 answers a Matroska target with a `TranscodingUrl` naming no
+    /// codec at all (`/videos/<id>/stream?…&TranscodeReasons=VideoCodecNotSupported`), which
+    /// copies the channel's own MPEG-2 through, while an MPEG-TS target gets a real encode
+    /// (`stream.ts?VideoCodec=h264…`; both measured on a DVB-style channel, 2026-12-07).
+    pub live: bool,
 }
 
 /// The DeviceProfile for this client: [`Capabilities`] in the server's vocabulary, shaped by what
@@ -370,7 +376,7 @@ pub(crate) fn device_profile(caps: &crate::catalog::capabilities::Capabilities, 
             "BreakOnNonKeyFrames": false,
         })],
         (false, None) => vec![json!({
-            "Container": "mkv",
+            "Container": if ask.live { "ts" } else { "mkv" },
             "Type": "Video",
             "VideoCodec": target_video,
             "AudioCodec": target_audio,
@@ -838,6 +844,7 @@ impl Jf<'_> {
             burn: ask.burn,
             hls: ask.hls_segment_secs,
             embed_bitmap,
+            live: ask.live,
         });
         let Some(r) = self.playback_info(&guid, profile, caps.max_audio_channels(), &InfoAsk {
             direct_play: ask.direct_play,
@@ -1233,6 +1240,8 @@ impl Jf<'_> {
 
     /// A bounded episode neighbourhood in the server's series order. Every episode start
     /// refreshes it, so Previous survives Next/Up Next without retaining a stale Plex queue.
+    /// A Live TV channel's queue is the channels either side of it in the server's channel order
+    /// ([`channel_neighbourhood`]), which CH▲ / CH▼ tune, whatever `continuous` says.
     /// Movies, extras and unavailable neighbourhoods remain a one-item queue.
     pub fn create_play_queue(&self, rk: &str, continuous: bool) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
@@ -1240,7 +1249,16 @@ impl Jf<'_> {
         let it: BaseItemDto = self.get(&super::api::Q::new(format!("/Items/{guid}")).s("userId", &uid)
             .s("Fields", "MediaSources").build())?;
         let mut rows = vec![convert::item(&it, 0)];
-        if continuous && it.kind == "Episode" {
+        if it.kind == "TvChannel" {
+            rows = vec![convert::channel(&it)];
+            let r: Option<QueryResult<BaseItemDto>> = self.get(&super::api::Q::new("/LiveTv/Channels")
+                .s("userId", &uid).b("AddCurrentProgram", true).b("EnableUserData", false)
+                .s("ImageTypeLimit", "1").s("EnableImageTypes", "Primary").build());
+            let channels = r.map(|r| r.items).unwrap_or_default();
+            if let Some(at) = channels.iter().position(|c| ids::normalize(&c.id) == guid) {
+                rows = channel_neighbourhood(&channels, at).into_iter().map(convert::channel).collect();
+            }
+        } else if continuous && it.kind == "Episode" {
             if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {
                 let r: Option<QueryResult<BaseItemDto>> = self.get(&super::api::Q::new(format!("/Shows/{series}/Episodes"))
                     .s("userId", &uid).s("AdjacentTo", &guid).b("IsMissing", false).s("Fields", "MediaSources").i("Limit", 3).build());
@@ -1270,6 +1288,19 @@ impl Jf<'_> {
     }
 }
 
+/// The channel at `at` with the one before and the one after it, in order, wrapping at both ends so
+/// CH▲ on the last channel tunes the first. Each channel appears once: two channels are a queue of
+/// two, and one is a queue of itself.
+fn channel_neighbourhood<T>(channels: &[T], at: usize) -> Vec<&T> {
+    let n = channels.len();
+    match n {
+        0 => Vec::new(),
+        1 => vec![&channels[at]],
+        2 => vec![&channels[at], &channels[1 - at]],
+        _ => vec![&channels[(at + n - 1) % n], &channels[at], &channels[(at + 1) % n]],
+    }
+}
+
 /// `UserConfiguration`'s playback half.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LanguagePrefs {
@@ -1285,6 +1316,31 @@ pub struct LanguagePrefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A channel's queue is it and its neighbours in channel order, wrapping, each channel once.
+    #[test]
+    fn a_channel_queue_wraps_around_the_channel_list() {
+        let list = [1, 2, 3, 4];
+        let at = |i| channel_neighbourhood(&list, i).into_iter().copied().collect::<Vec<_>>();
+        assert_eq!(at(1), [1, 2, 3]);
+        assert_eq!(at(0), [4, 1, 2], "the first channel's previous is the last");
+        assert_eq!(at(3), [3, 4, 1], "the last channel's next is the first");
+        assert_eq!(channel_neighbourhood(&[7, 8], 1).into_iter().copied().collect::<Vec<_>>(), [8, 7]);
+        assert_eq!(channel_neighbourhood(&[7], 0).into_iter().copied().collect::<Vec<_>>(), [7]);
+    }
+
+    /// A channel's queue row plays its live part and carries the programme on air.
+    #[test]
+    fn a_channel_queue_row_plays_its_live_part() {
+        let it: crate::jf::models::BaseItemDto = serde_json::from_str(r#"{"Id":"b963cb586628f3ccfd11cad3df04d119","Name":"NJ Test One","Type":"TvChannel",
+            "CurrentProgram":{"Id":"fedcba9876543210fedcba9876543210","Name":"Signal Check","Type":"Program"},
+            "MediaSources":[{"Id":"80aff5a2f3744077f4b412e575a5478e","Protocol":"Http","Container":"ts"}]}"#).unwrap();
+        let row = crate::catalog::QueueRow::of_for_test(convert::channel(&it));
+        assert_eq!(row.kind, convert::CHANNEL_KIND);
+        assert_eq!(row.part, convert::live_part(&it.id), "not the tuner's media source");
+        assert_eq!(row.summary, "Signal Check");
+        assert_eq!(row.title, "NJ Test One");
+    }
 
     /// Issue #52: a server mounted at `/jellyfin` gets every media URL under the mount, once —
     /// whether the path is one this app built or a `TranscodingUrl` that already carried it —
@@ -1325,7 +1381,7 @@ mod tests {
         let mut device = device();
         device.native_audio_limits.insert("aac".into(), 2);
         let caps = crate::catalog::capabilities::Capabilities::of(&device, nj_platform::devcaps::dv::DvCapability::Unknown);
-        let profile = device_profile(&caps, &ProfileAsk { direct: true, forced: true, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+        let profile = device_profile(&caps, &ProfileAsk { direct: true, forced: true, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
         let rows = profile["CodecProfiles"].as_array().unwrap();
         assert!(rows.iter().any(|row| row["Type"] == "VideoAudio" && row["Codec"] == "aac"
             && row["Conditions"][0]["Property"] == "AudioChannels"
@@ -1338,7 +1394,7 @@ mod tests {
     fn a_full_core_dts_decoder_is_advertised_for_dts_hd_7_1() {
         let dts_ceiling = |device: &nj_platform::devcaps::Caps, forced: bool| {
             let caps = crate::catalog::capabilities::Capabilities::of(device, nj_platform::devcaps::dv::DvCapability::Unknown);
-            let p = device_profile(&caps, &ProfileAsk { direct: true, forced, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+            let p = device_profile(&caps, &ProfileAsk { direct: true, forced, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
             p["CodecProfiles"].as_array().unwrap().iter()
                 .find(|row| row["Codec"] == "dts" && row["Conditions"][0]["Property"] == "AudioChannels")
                 .map(|row| row["Conditions"][0]["Value"].as_str().unwrap().to_owned())
@@ -1361,7 +1417,7 @@ mod tests {
         device.audio_converter = true;
         let caps = crate::catalog::capabilities::Capabilities::of(&device, nj_platform::devcaps::dv::DvCapability::Unknown);
         for forced in [false, true] {
-            let p = device_profile(&caps, &ProfileAsk { direct: true, forced, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+            let p = device_profile(&caps, &ProfileAsk { direct: true, forced, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
             let dp = p["DirectPlayProfiles"][0]["AudioCodec"].as_str().unwrap().to_string();
             for codec in ["truehd", "flac", "pcm_s24le", "pcm_bluray"] {
                 assert!(dp.split(',').any(|c| c == codec), "{codec} in {dp} (forced={forced})");
@@ -1373,14 +1429,14 @@ mod tests {
                 assert!(!target["AudioCodec"].as_str().unwrap().contains("truehd"));
             }
         }
-        let off = profile(&ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+        let off = profile(&ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
         assert_eq!(off["DirectPlayProfiles"][0]["AudioCodec"], "aac,ac3,eac3,dts", "no converter, no claim");
     }
 
     #[test]
     fn opus_payload_support_alone_does_not_enable_server_profiles() {
         for forced in [false, true] {
-            let p = profile(&ProfileAsk { direct: true, forced, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+            let p = profile(&ProfileAsk { direct: true, forced, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
             assert!(!p["DirectPlayProfiles"][0]["AudioCodec"].as_str().unwrap().split(',').any(|c| c == "opus"));
             for target in p["TranscodingProfiles"].as_array().unwrap() {
                 assert!(!target["AudioCodec"].as_str().unwrap().split(',').any(|c| c == "opus"));
@@ -1390,7 +1446,7 @@ mod tests {
 
     #[test]
     fn the_direct_profile_advertises_the_panels_own_decode_limits() {
-        let p = profile(&ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+        let p = profile(&ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
         let dp = &p["DirectPlayProfiles"][0];
         assert_eq!(dp["VideoCodec"], "h264,hevc");
         assert_eq!(dp["AudioCodec"], "aac,ac3,eac3,dts");
@@ -1436,7 +1492,7 @@ mod tests {
     fn the_profile_states_the_measured_panels_video_ranges() {
         use nj_platform::devcaps::{dv::DvCapability, hdr::HdrCapability};
         let d = device();
-        let ask = ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true };
+        let ask = ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false };
         let caps = crate::catalog::capabilities::Capabilities::of(&d, DvCapability::Unknown);
         let unmeasured = device_profile(&caps, &ask);
         assert_eq!(range_condition(&unmeasured, "hevc"), None);
@@ -1455,7 +1511,7 @@ mod tests {
     #[test]
     fn av1_dolby_negotiation_requires_an_av1_decoder() {
         use nj_platform::devcaps::{dv::DvCapability, hdr::HdrCapability};
-        let ask = ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true };
+        let ask = ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false };
         let mut d = device();
         for av1 in [false, true] {
             d.av1 = av1;
@@ -1479,7 +1535,7 @@ mod tests {
     #[test]
     fn a_ceiling_bounds_the_original_file_as_well_as_the_encode() {
         let c = Ceiling { max_kbps: 4000, max_w: 1280, max_h: 720 };
-        let p = profile(&ProfileAsk { direct: false, forced: false, ceiling: Some(c), burn: true, hls: None, embed_bitmap: true });
+        let p = profile(&ProfileAsk { direct: false, forced: false, ceiling: Some(c), burn: true, hls: None, embed_bitmap: true, live: false });
         assert_eq!(p["MaxStreamingBitrate"], 4_000_000);
         // The whole point: an explicit ask the direct-play branch cannot ignore.
         assert_eq!(p["MaxStaticBitrate"], 4_000_000);
@@ -1498,9 +1554,17 @@ mod tests {
     /// is still never offered direct play: the route's own gate (`part_is_streamable`) holds it back
     /// before the server is asked.
     #[test]
+    fn a_live_channel_is_converted_to_mpeg_ts() {
+        let caps = crate::catalog::capabilities::Capabilities::of(&nj_platform::devcaps::caps(), nj_platform::devcaps::dv::DvCapability::Unknown);
+        let ask = |live| ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live };
+        assert_eq!(device_profile(&caps, &ask(true))["TranscodingProfiles"][0]["Container"], "ts");
+        assert_eq!(device_profile(&caps, &ask(false))["TranscodingProfiles"][0]["Container"], "mkv");
+    }
+
+    #[test]
     fn mpeg_ts_is_offered_for_direct_play() {
         let caps = crate::catalog::capabilities::Capabilities::of(&nj_platform::devcaps::caps(), nj_platform::devcaps::dv::DvCapability::Unknown);
-        let ask = ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true };
+        let ask = ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false };
         let p = device_profile(&caps, &ask);
         let containers = p["DirectPlayProfiles"][0]["Container"].as_str().unwrap().to_string();
         assert!(containers.split(',').any(|c| c == "ts"), "{containers}");
@@ -1515,7 +1579,7 @@ mod tests {
         d.av1_row = (1920, 1080, 60);
         let caps = crate::catalog::capabilities::Capabilities::of(&d, nj_platform::devcaps::dv::DvCapability::Unknown)
             .with_hdr(nj_platform::devcaps::hdr::HdrCapability::Supported);
-        let ask = ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true };
+        let ask = ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false };
         let p = device_profile(&caps, &ask);
         let dp = &p["DirectPlayProfiles"][0];
         assert_eq!(dp["VideoCodec"], "h264,hevc,vp9,av1");
@@ -1538,7 +1602,7 @@ mod tests {
 
         let hls = device_profile(
             &caps,
-            &ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: Some(2), embed_bitmap: true },
+            &ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: Some(2), embed_bitmap: true, live: false },
         );
         assert_eq!(hls["TranscodingProfiles"][0]["VideoCodec"], "h264,hevc", "TS segments carry no VP9/AV1 lane");
 
@@ -1548,7 +1612,7 @@ mod tests {
 
     #[test]
     fn an_hls_ask_offers_an_hls_conversion() {
-        let p = profile(&ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: Some(2), embed_bitmap: true });
+        let p = profile(&ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: Some(2), embed_bitmap: true, live: false });
         let t = &p["TranscodingProfiles"][0];
         assert_eq!(p["TranscodingProfiles"].as_array().unwrap().len(), 1);
         assert_eq!(t["Protocol"], "hls");
@@ -1562,14 +1626,14 @@ mod tests {
 
     #[test]
     fn no_ceiling_leaves_both_rates_unbounded() {
-        let p = profile(&ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+        let p = profile(&ProfileAsk { direct: true, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
         assert_eq!(p["MaxStreamingBitrate"], UNBOUNDED_BPS);
         assert_eq!(p["MaxStaticBitrate"], UNBOUNDED_BPS);
     }
 
     #[test]
     fn a_conversion_still_offers_the_soft_subtitle_methods() {
-        let p = profile(&ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+        let p = profile(&ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
         let subs = p["SubtitleProfiles"].as_array().unwrap();
         assert!(!subs.is_empty(), "an empty list asks the server to burn the item's default track");
         // Text travels as a sidecar, so the video lane stays copyable...
@@ -1647,7 +1711,7 @@ mod tests {
 
     #[test]
     fn forced_original_offers_no_target_and_no_limits() {
-        let p = profile(&ProfileAsk { direct: true, forced: true, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+        let p = profile(&ProfileAsk { direct: true, forced: true, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
         assert!(p["TranscodingProfiles"].as_array().unwrap().is_empty());
         assert!(p["CodecProfiles"].as_array().unwrap().is_empty());
     }
@@ -1658,7 +1722,7 @@ mod tests {
     fn forced_original_offers_dts_only_with_a_dts_row() {
         let audio = |c: &nj_platform::devcaps::Caps| {
             let caps = crate::catalog::capabilities::Capabilities::of(c, nj_platform::devcaps::dv::DvCapability::Unknown);
-            let ask = ProfileAsk { direct: true, forced: true, ceiling: None, burn: false, hls: None, embed_bitmap: true };
+            let ask = ProfileAsk { direct: true, forced: true, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false };
             device_profile(&caps, &ask)["DirectPlayProfiles"][0]["AudioCodec"].as_str().unwrap().to_string()
         };
         assert_eq!(audio(&device()), "aac,ac3,eac3,dts");
@@ -1723,7 +1787,7 @@ mod tests {
     /// H.264 to a pipeline loaded for HEVC (live 12.0, 2026-10-08).
     #[test]
     fn an_encoded_lane_is_the_codec_the_server_encodes() {
-        let p = profile(&ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true });
+        let p = profile(&ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap: true, live: false });
         assert_eq!(p["TranscodingProfiles"][0]["VideoCodec"], "h264,hevc");
         let url = "/videos/x/stream.mkv?VideoCodec=h264,hevc&AudioCodec=ac3,eac3,aac";
         let hevc = MediaStream { kind: "Video".into(), codec: Some("hevc".into()), ..Default::default() };
@@ -1814,7 +1878,7 @@ mod tests {
                 .map(|s| (s["Format"].as_str().unwrap().to_string(), s["Method"].as_str().unwrap().to_string()))
                 .collect()
         };
-        let conversion = |embed_bitmap| ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap };
+        let conversion = |embed_bitmap| ProfileAsk { direct: false, forced: false, ceiling: None, burn: false, hls: None, embed_bitmap, live: false };
         let reask = methods(&profile(&conversion(false)));
         assert!(!reask.is_empty(), "an empty list would ask the server to burn");
         assert!(reask.iter().all(|(_, m)| m == "External"), "{reask:?}");

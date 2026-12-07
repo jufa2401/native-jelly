@@ -185,6 +185,30 @@ impl Fixture {
     }
 }
 #[test]
+fn pinned_filters_keep_the_browsed_row_when_entered_and_left() {
+    let _guard = nj_base::testlock::serial();
+    let fixture = Fixture::new(1, 3_000, 2);
+    let mut page = fixture.screen();
+    let mut engine = FocusEngine::new();
+    let card = page.key(page.pair.detail.elem_at(1_800).unwrap());
+    fixture.step(&mut page, &mut engine, ScreenEvent::Enter(Enter::Fresh {
+        focus: FocusTarget::Elem(card),
+    }));
+    let scroll = page.scroll_target;
+    page.scroll.jump(scroll);
+    page.relayout(Some(card));
+    let chip = page.place(&FILTER, &fixture.cx(&engine), At::Drawn).unwrap().rect;
+    let poster = page.place(&card.elem, &fixture.cx(&engine), At::Drawn).unwrap();
+    assert!(chip.y >= crate::ui::widgets::TOP_BAR_BOTTOM);
+    assert!(chip.y + chip.h <= poster.clip.y && poster.rect.y >= chip.y + chip.h);
+    fixture.direction(&mut page, &mut engine, Dir::Left);
+    assert_eq!(engine.current(OWNER), Some(page.key(FILTER)));
+    assert_eq!(page.scroll_target, scroll);
+    fixture.direction(&mut page, &mut engine, Dir::Down);
+    assert_eq!(engine.current(OWNER), Some(card));
+}
+
+#[test]
 fn shows_requested_before_discovery_stays_loading_and_never_fetches_the_foreign_movie_listing() {
     let _guard = nj_base::testlock::serial();
     let mut fixture = Fixture::new(0, 12, 0);

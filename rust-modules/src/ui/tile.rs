@@ -25,6 +25,9 @@ pub enum TileKind {
     Season,
     Episode,
     Collection,
+    /// A Live TV channel. Its artwork is the channel's LOGO, drawn whole on a plain card
+    /// (`widgets::channel_logo_rect`) rather than cover-cropped like a poster.
+    Channel,
     Other,
 }
 

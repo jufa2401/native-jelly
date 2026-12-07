@@ -71,10 +71,14 @@ const PLAINTEXT_CANCEL_ELEM: u32 = 0x0F00;
 const PLAINTEXT_CONNECT_ELEM: u32 = 0x0F01;
 
 /// Parent/container semantic strip keys. Positions are deliberately not encoded here.
-pub(crate) const STRIP_HOME_ELEM: u32 = crate::ui::dispatch::STRIP_BASE;
-pub(crate) const STRIP_MOVIES_ELEM: u32 = crate::ui::dispatch::STRIP_BASE + 1;
-pub(crate) const STRIP_SHOWS_ELEM: u32 = crate::ui::dispatch::STRIP_BASE + 2;
-pub(crate) const STRIP_SEARCH_ELEM: u32 = crate::ui::dispatch::STRIP_BASE + 3;
+#[cfg(test)]
+pub(crate) const STRIP_HOME_ELEM: u32 = HomeTab::Home.strip_elem();
+#[cfg(test)]
+pub(crate) const STRIP_MOVIES_ELEM: u32 = HomeTab::Movies.strip_elem();
+#[cfg(test)]
+pub(crate) const STRIP_SHOWS_ELEM: u32 = HomeTab::Shows.strip_elem();
+#[cfg(test)]
+pub(crate) const STRIP_SEARCH_ELEM: u32 = HomeTab::Search.strip_elem();
 pub(crate) const STRIP_ACCOUNT_ELEM: u32 = crate::ui::dispatch::STRIP_BASE + 4;
 
 const MAX_ITEMS: usize = crate::catalog_fetch::MAX_SHELF_ITEMS;
@@ -1222,14 +1226,8 @@ impl HomeScreen {
     }
 
     fn request_for_strip(elem: u32) -> Option<HomeReq> {
-        Some(match elem {
-            STRIP_HOME_ELEM => HomeReq::Tab(HomeTab::Home),
-            STRIP_MOVIES_ELEM => HomeReq::Tab(HomeTab::Movies),
-            STRIP_SHOWS_ELEM => HomeReq::Tab(HomeTab::Shows),
-            STRIP_SEARCH_ELEM => HomeReq::Tab(HomeTab::Search),
-            STRIP_ACCOUNT_ELEM => HomeReq::Account,
-            _ => return None,
-        })
+        if elem == STRIP_ACCOUNT_ELEM { Some(HomeReq::Account) }
+        else { HomeTab::from_strip_elem(elem).map(HomeReq::Tab) }
     }
 
     fn reseat<H: HomeLike>(&mut self, focus: FocusTarget<u32>, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
@@ -1282,12 +1280,7 @@ impl HomeScreen {
                 self.reseat(FocusTarget::ContainerGroup(HERO_GROUP), cx, fx);
             }
             HomeCmd::FocusStrip(tab) => {
-                let elem = match tab {
-                    HomeTab::Home => STRIP_HOME_ELEM,
-                    HomeTab::Movies => STRIP_MOVIES_ELEM,
-                    HomeTab::Shows => STRIP_SHOWS_ELEM,
-                    HomeTab::Search => STRIP_SEARCH_ELEM,
-                };
+                let elem = tab.strip_elem();
                 self.strip_chosen = true;
                 self.reseat(
                     FocusTarget::Elem(FocusKey {

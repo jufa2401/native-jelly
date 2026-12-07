@@ -113,6 +113,7 @@ pub(crate) enum TrackRow {
     Loudness,
     /// The Subtitles tab's Off row.
     SubOff,
+    DownloadSubtitles,
     /// A Subtitles-tab track row — the index into the playing item's subs list.
     Sub(usize),
     /// The Timing row (hands off to the Timing capsule).
@@ -247,6 +248,7 @@ impl FormId for TrackRow {
             TrackRow::Sub(i) => 0x0004_0000 + i as u32,
             TrackRow::Timing => 0x0005_0000,
             TrackRow::Style => 0x0005_0001,
+            TrackRow::DownloadSubtitles => 0x0005_0002,
             TrackRow::OpenField(f) => 0x0006_0000 + f.ordinal(),
             TrackRow::Choice(f, i) => rung(f, i),
             TrackRow::OpenOther => 0x0008_0000,
@@ -501,6 +503,7 @@ pub(crate) enum TrackOk {
     /// Open the Timing capsule overlay: `screens::player::overlay`'s `activate` dismisses the
     /// Tracks panel and asks for `OverlayKind::Timing` in its place.
     OpenTiming,
+    OpenDownloads,
     /// OK does nothing and must not close the panel either: the dim Timing row while subtitles are
     /// Off, a locked Timing / Style row, a disabled Size / Position row, and a re-pick of the
     /// rung that is already checked.
@@ -653,18 +656,6 @@ impl TrackMenuState {
             .map(|s| s.id)
             .unwrap_or(0)
     }
-    /// Plex stream id of the chosen subtitle track (for &subtitleStreamID), or 0 if Off
-    pub(crate) fn sub_stream_id(&self, meta: metadata::MetadataView<'_>) -> i64 {
-        let i = self.active_sub();
-        if i < 0 {
-            return 0;
-        }
-        tracks(meta)
-            .and_then(|t| t.subs.get(i as usize))
-            .map(|s| s.id)
-            .unwrap_or(0)
-    }
-
     /// Derive the checked tracks from the PLAYBACK state — the route owns the truth
     /// (CUR_AUDIO_SID/CUR_SUB_SID, set by the start-of-play pick and every commit): the auto-picked
     /// default/smart-DP track is checked on first open, a replayed item resets with the playback,
@@ -986,6 +977,7 @@ impl TrackMenuState {
             Some(Activation::Action(())) => {}
         }
         match id {
+            TrackRow::DownloadSubtitles => TrackOk::OpenDownloads,
             TrackRow::Choice(field, rung) => self.pick_style(field, rung),
             // Read LIVE, not from the form: a pick in this same open (`active_sub` written below,
             // no rebuild) must make the next OK on Timing open the capsule.
@@ -1010,29 +1002,14 @@ impl TrackMenuState {
     fn commit_sub(&mut self, new_sub: c_int, meta: metadata::MetadataView<'_>) -> TrackOk {
         let changed = self.active_sub != new_sub;
         self.active_sub = new_sub;
-        // the client renderer takes the EMBEDDED-subtitle ordinal (what the demuxer
-        // enumerates); an external pick has no demux ordinal — it is drawn by the sidecar
-        // renderer on direct play, or burned
-        let ridx = tracks(meta)
-            .filter(|_| new_sub >= 0)
-            .map(|t| metadata::sub_render_ordinal(&t.subs, new_sub as usize))
-            .unwrap_or(-1);
         if changed {
             crate::diag::event(crate::diag::schema::DiagEvent::FeatureUsed {
                 feature: crate::diag::schema::Feature::SubtitleTrack,
             });
         }
-        let sidecar = tracks(meta)
-            .filter(|_| new_sub >= 0)
-            .and_then(|t| t.subs.get(new_sub as usize))
-            .filter(|s| s.sidecar_renderable());
+        let subs = tracks(meta).map_or(&[][..], |item| item.subs.as_slice());
         TrackOk::Commit {
-            commit: TrackCommit::Subtitle {
-                render_ordinal: ridx,
-                stream_id: self.sub_stream_id(meta),
-                sidecar_key: sidecar.map(|s| s.key.clone()),
-                sidecar_codec: sidecar.map(|s| s.codec.clone()).unwrap_or_default(),
-            },
+            commit: subtitle_commit(subs, usize::try_from(new_sub).ok()),
             keep_open: false,
         }
     }
@@ -1416,7 +1393,13 @@ impl TrackMenuState {
         let locked = crate::route::live_is_own_burn(ps);
         let show_timing = crate::route::client_renders_subtitle(ps) || locked;
         let model = self.sub_model(ps, meta, show_timing);
-        (table_form(&model, self.active_sub, self.offset_ms, locked), model)
+        let mut form = table_form(&model, self.active_sub, self.offset_ms, locked);
+        if tracks(meta).and_then(|t| crate::jf::convert::media_source_id(&t.part)).is_some() {
+            form = form.section(FormSection::new("").item(
+                TrackRow::DownloadSubtitles, RowKind::Button, (), Row::new(nj_platform::i18n::msg::jellyfin_subtitles_title()),
+            ));
+        }
+        (form, model)
     }
 
     /// The Subtitles model for the current item and route — the one place the root and the pages
@@ -1758,6 +1741,46 @@ fn tracks<'a>(meta: metadata::MetadataView<'a>) -> Option<&'a metadata::PlayingI
 fn n_audio(meta: metadata::MetadataView<'_>) -> c_int {
     tracks(meta).map(|t| t.audio.len()).unwrap_or(0) as c_int
 }
+
+fn subtitle_commit(subs: &[metadata::Stream], index: Option<usize>) -> TrackCommit {
+    let stream = index.and_then(|i| subs.get(i));
+    let sidecar = stream.filter(|s| s.sidecar_renderable());
+    TrackCommit::Subtitle {
+        render_ordinal: index.map_or(-1, |i| metadata::sub_render_ordinal(subs, i)),
+        stream_id: stream.map_or(0, |s| s.id),
+        sidecar_key: sidecar.map(|s| s.key.clone()),
+        sidecar_codec: sidecar.map(|s| s.codec.clone()).unwrap_or_default(),
+    }
+}
+
+fn subtitle_is_offered(stream: &metadata::Stream, transcoding: bool) -> bool {
+    !stream.external || stream.sidecar_renderable() || transcoding
+}
+
+/// Resolve a provider download against the file that is still playing, just as a pick in
+/// its Subtitles menu would. Stream IDs can also exist on another version of the title.
+pub(crate) fn downloaded_subtitle_commit(
+    playing: &metadata::PlayingItem,
+    target: &crate::jf::subtitles::Target,
+    stream_id: i64,
+    transcoding: bool,
+) -> Option<TrackCommit> {
+    let index = downloaded_subtitle_index(playing, target, stream_id, transcoding)?;
+    Some(subtitle_commit(&playing.subs, Some(index)))
+}
+
+pub(crate) fn downloaded_subtitle_index(
+    playing: &metadata::PlayingItem,
+    target: &crate::jf::subtitles::Target,
+    stream_id: i64,
+    transcoding: bool,
+) -> Option<usize> {
+    if playing.sid != target.sid || playing.rk != target.rk || playing.part != target.part {
+        return None;
+    }
+    playing.subs.iter().position(|s| s.id == stream_id && s.external && subtitle_is_offered(s, transcoding))
+}
+
 /// Subtitle rows offered on this route: text sidecars can be drawn on direct play;
 /// all sidecars are offered during a conversion, which delivers them as a file or burns them.
 fn visible_subs(ps: &crate::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> Vec<usize> {
@@ -1767,7 +1790,7 @@ fn visible_subs(ps: &crate::route::PlaybackSession, meta: metadata::MetadataView
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| {
-                    !s.external || s.sidecar_renderable() || crate::route::is_transcoding(ps)
+                    subtitle_is_offered(s, crate::route::is_transcoding(ps))
                 })
                 .map(|(i, _)| i)
                 .collect()
@@ -2070,6 +2093,27 @@ mod tests {
             title: title.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn downloaded_subtitle_uses_the_external_track_on_the_current_file() {
+        let key = "/Videos/film/version/Subtitles/3/0/Stream.srt";
+        let mut english = stream(4, 3, "English", "eng", "");
+        english.external = true;
+        english.key = key.into();
+        let mut film = metadata::PlayingItem::with_subs(vec![stream(2, 1, "English", "eng", ""), english]);
+        film.part = "/media/version".into();
+        let mut target = crate::jf::subtitles::Target { sid: film.sid, rk: film.rk.clone(), part: film.part.clone() };
+        assert_eq!(downloaded_subtitle_commit(&film, &target, 4, false), Some(TrackCommit::Subtitle {
+            render_ordinal: -1, stream_id: 4, sidecar_key: Some(key.into()), sidecar_codec: "srt".into(),
+        }));
+        assert!(downloaded_subtitle_commit(&film, &target, 2, false).is_none());
+        assert!(downloaded_subtitle_commit(&film, &target, 5, false).is_none());
+        film.subs[1].codec = "dvd_subtitle".into();
+        assert!(downloaded_subtitle_commit(&film, &target, 4, false).is_none());
+        assert!(downloaded_subtitle_commit(&film, &target, 4, true).is_some());
+        target.part = "/media/another-version".into();
+        assert!(downloaded_subtitle_commit(&film, &target, 4, true).is_none());
     }
 
     // ---- sub_layout: a single "yours" language is flat under "Subtitles" ----------------------

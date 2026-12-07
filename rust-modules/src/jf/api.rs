@@ -224,8 +224,12 @@ impl<'a> Jf<'a> {
     }
 
     fn send(&self, path: &str, method: Method, body: Option<&[u8]>) -> Option<crate::http::Reply> {
-        let auth = self.auth_header();
-        let mut headers = vec![crate::http::ACCEPT_JSON, auth.as_str()];
+        self.send_as(&self.auth_header(), path, method, body)
+    }
+
+    /// A queued edit keeps the credential of the viewer who requested it, even if the TV switches profiles.
+    pub(super) fn send_as(&self, auth: &str, path: &str, method: Method, body: Option<&[u8]>) -> Option<crate::http::Reply> {
+        let mut headers = vec![crate::http::ACCEPT_JSON, auth];
         if body.is_some() {
             headers.push("Content-Type: application/json");
         }

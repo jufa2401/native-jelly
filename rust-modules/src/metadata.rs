@@ -6,6 +6,7 @@
 use std::os::raw::c_int;
 pub(crate) mod record;
 pub(crate) mod sub_layout;
+pub(crate) mod subtitle_download;
 pub(crate) mod track_label;
 pub(crate) mod track_names;
 use std::panic::catch_unwind;
@@ -1753,9 +1754,11 @@ impl Detail {
 
     /// **Is there a track choice to make before Play?** — a file of its own ([`Self::has_own_file`],
     /// so never a show container, whose lists are borrowed from an episode), and more than one
-    /// audio track or any subtitle. The rule behind the Detail hero's *Audio & Subtitles* pill.
+    /// audio track or any subtitle. A Jellyfin video also offers remote subtitle search when
+    /// its file has no subtitle tracks yet.
     pub(crate) fn has_track_choice(&self) -> bool {
-        self.has_own_file() && (self.audio.len() > 1 || !self.subs.is_empty())
+        self.has_own_file() && (self.audio.len() > 1 || !self.subs.is_empty()
+            || crate::jf::convert::media_source_id(&self.part).is_some())
     }
 
     /// The extras row whose rating key is `rk`, if this detail carries it.
@@ -2460,6 +2463,8 @@ pub(crate) struct PlayingItem {
     /// would be the wrong file's, with nothing on screen to say so.
     pub(crate) sid: crate::catalog::ServerId,
     pub(crate) rk: String,
+    /// The file version the playing tracks describe.
+    pub(crate) part: String,
     pub(crate) audio: Vec<Stream>,
     pub(crate) subs: Vec<Stream>,
     pub(crate) video_fps: f64, // the played leaf's video fps (0 = unknown) — feeds the Load esInfo
@@ -2496,6 +2501,7 @@ impl PlayingItem {
         PlayingItem {
             sid: crate::catalog::ServerId::from_raw(0),
             rk: "rk".into(),
+            part: String::new(),
             audio: Vec::new(),
             subs,
             video_fps: 0.0,
@@ -2542,6 +2548,7 @@ fn cached_playing(state: &MetadataState, sid: crate::catalog::ServerId, rk: &str
         .map(|d| PlayingItem {
             sid,
             rk: rk.to_string(),
+            part: d.part.clone(),
             audio: d.audio.clone(),
             subs: d.subs.clone(),
             video_fps: d.video_fps,
@@ -2598,6 +2605,7 @@ pub(crate) fn fetch_playing_item(sid: crate::catalog::ServerId, rk: &str, part: 
     Some(PlayingItem {
         sid,
         rk: rk.to_string(),
+        part: version.and_then(|m| m.part.first()).map(|p| p.key.clone()).unwrap_or_default(),
         audio,
         subs,
         video_fps,

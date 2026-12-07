@@ -426,7 +426,7 @@ impl PlayerOverlayScreen {
         match &mut self.panel {
             Panel::Tracks(p) => match p.commit_sub_track(i, meta) {
                 TrackOk::Commit { commit, .. } => Some(commit),
-                TrackOk::Dismiss | TrackOk::OpenTiming | TrackOk::Inert | TrackOk::Navigated => None,
+                TrackOk::Dismiss | TrackOk::OpenTiming | TrackOk::OpenDownloads | TrackOk::Inert | TrackOk::Navigated => None,
             },
             _ => None,
         }
@@ -449,7 +449,7 @@ impl PlayerOverlayScreen {
             p.focus_row(row);
             return match p.on_ok(meta) {
                 TrackOk::Commit { commit, .. } => Some(commit),
-                TrackOk::Dismiss | TrackOk::OpenTiming | TrackOk::Inert | TrackOk::Navigated => None,
+                TrackOk::Dismiss | TrackOk::OpenTiming | TrackOk::OpenDownloads | TrackOk::Inert | TrackOk::Navigated => None,
             };
         }
         None
@@ -524,6 +524,14 @@ impl PlayerOverlayScreen {
                 // a dim row (Timing while subtitles are Off, a locked Style row): nothing happens and
                 // the panel stays. A Nav row opened a page: the panel stays with its rows replaced.
                 TrackOk::Inert | TrackOk::Navigated => self.moved(fx),
+                TrackOk::OpenDownloads => {
+                    if let Some(t) = H::metadata(cx).playing() {
+                        let target = crate::jf::subtitles::Target { sid: t.sid, rk: t.rk.clone(), part: t.part.clone() };
+                        let r = crate::ui::page_stack::PopoverPanel::panel_rect(p, cx.measure);
+                        Self::ask(fx, PlayerReq::SubtitleDownloads { target, anchor: [r.x, r.y, r.w, r.h].map(f32::to_bits) });
+                        self.moved(fx);
+                    }
+                }
                 TrackOk::OpenTiming => {
                     // The Tracks→Timing hand-off (plan §4): dismiss THIS entry and ask for a fresh
                     // `Timing` overlay. `open_player_overlay` sees a different slot

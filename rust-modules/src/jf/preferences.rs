@@ -260,6 +260,11 @@ impl PreferenceRequest {
 fn cultures(send: &mut dyn FnMut(Method, &str, Option<&[u8]>) -> Answer)
     -> Result<Vec<Culture>, PreferenceError>
 {
+    let body = accepted(send(Method::Get, "/Localization/Cultures", None))?;
+    parse_cultures(&body)
+}
+
+pub(super) fn parse_cultures(body: &[u8]) -> Result<Vec<Culture>, PreferenceError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct CultureDto {
@@ -268,8 +273,7 @@ fn cultures(send: &mut dyn FnMut(Method, &str, Option<&[u8]>) -> Answer)
         #[serde(default, rename = "ThreeLetterISOLanguageName")]
         three_letter: Option<String>,
     }
-    let body = accepted(send(Method::Get, "/Localization/Cultures", None))?;
-    let list: Vec<CultureDto> = serde_json::from_slice(&body).map_err(|_| PreferenceError::InvalidResponse)?;
+    let list: Vec<CultureDto> = serde_json::from_slice(body).map_err(|_| PreferenceError::InvalidResponse)?;
     let mut out: Vec<Culture> = Vec::with_capacity(list.len());
     for c in list {
         let Some(code) = c.three_letter.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { continue };

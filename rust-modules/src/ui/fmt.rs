@@ -65,6 +65,24 @@ pub(crate) fn time_left(remaining_ms: i64) -> String {
     }
 }
 
+/// How far the TV's local time runs ahead of UTC at `unix_s`, in seconds — the zone the set is
+/// configured for (on webOS `/etc/localtime` links to the zone file the Settings app writes), with
+/// its summer time. 0 when the C library cannot say.
+pub(crate) fn local_offset_s(unix_s: i64) -> i64 {
+    let t = unix_s as libc::time_t;
+    // SAFETY: `localtime_r` writes only into the `tm` it is handed; both outlive the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() { return 0; }
+    i64::from(tm.tm_gmtoff)
+}
+
+/// The local time of day at `unix_s` (UTC seconds) under `offset_s` ([`local_offset_s`]) — "18:30",
+/// on the 24-hour clock.
+pub(crate) fn time_of_day(unix_s: i64, offset_s: i64) -> String {
+    let s = (unix_s + offset_s).rem_euclid(86_400);
+    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+}
+
 /// Playback clock — "1:23:45" past the hour, else "3:45" (scrubber clocks, chapter stamps).
 pub(crate) fn clock(ms: i64) -> String {
     let s = (ms / 1000).max(0);
@@ -191,6 +209,17 @@ pub(crate) fn resolution(res: &str, width: i64, height: i64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::resolution;
+
+    /// A time of day is the local wall clock: the offset applies, and it wraps past midnight.
+    #[test]
+    fn a_time_of_day_reads_on_the_local_clock() {
+        let t = super::time_of_day;
+        let utc_0730 = 1_765_092_600; // 2025-12-07T07:30:00Z
+        assert_eq!(t(utc_0730, 0), "07:30");
+        assert_eq!(t(utc_0730, 11 * 3600), "18:30");
+        assert_eq!(t(utc_0730, -8 * 3600), "23:30");
+        assert_eq!(t(utc_0730, 5 * 3600 + 45 * 60), "13:15");
+    }
 
     /// The mapping is fed PMS's own values, and PMS string-encodes them — including the ones that
     /// look like integers ("1080"), which is the case that must come out as "1080p" and not as a

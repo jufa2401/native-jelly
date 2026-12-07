@@ -1,7 +1,7 @@
 //! The **profile menu** — a registered `Style::Sheet` surface on the shared `ModalStack`, opened
 //! from the top-left profile chip. Switch Plex Home profile ("Change profile" → who's-watching),
 //! "Sign out", "Sign in", Settings, and — in a lab build — "Send diagnostics". Signed in to
-//! Jellyfin it is that user's menu instead: headed "name · server", with *Switch user* (when
+//! Jellyfin it is that user's menu instead: headed "name · server", with *Playlists*, *Switch user* (when
 //! someone else is kept on this television), *Add user* and *Sign out of name*. Until the session
 //! settles (the storage helper has not answered) it is a note that the account is still loading,
 //! with Settings under it ([`pending_form`], #51).
@@ -72,6 +72,7 @@ pub(crate) enum Action {
     SendDiagnostics,
     /// **Jellyfin: Switch user** — the who's-watching screen. Offered when another user is kept.
     SwitchUser,
+    Playlists,
     /// **Jellyfin: Add user** — sign another person in to the same server.
     AddUser,
 }
@@ -88,6 +89,7 @@ impl FormId for Action {
             Action::SendDiagnostics => 5,
             Action::SwitchUser => 6,
             Action::AddUser => 7,
+            Action::Playlists => 8,
         })
     }
 }
@@ -199,6 +201,7 @@ fn label(a: Action) -> &'static str {
         Action::Settings => nj_platform::i18n::msg::settings_account_settings(),
         Action::SendDiagnostics => nj_platform::i18n::msg::settings_account_diagnostics(),
         Action::SwitchUser => nj_platform::i18n::msg::settings_account_switch_user(),
+        Action::Playlists => nj_platform::i18n::msg::jellyfin_playlist_title(),
         Action::AddUser => nj_platform::i18n::msg::settings_account_add_user(),
     }
 }
@@ -240,6 +243,7 @@ fn jellyfin_form(jf: &JfAccount, lab: bool) -> (String, Form<Action, Action, Inf
     let header = if jf.server.is_empty() || jf.server == jf.name { jf.name.clone() } else { format!("{} · {}", jf.name, jf.server) };
     let mut sec = FormSection::from_head(Section::new(header.clone()).server_header());
     let rows = [
+        (Action::Playlists, true),
         (Action::SwitchUser, jf.others),
         (Action::AddUser, true),
         (Action::SignOut, true),
@@ -277,7 +281,7 @@ fn pending_form() -> (String, Form<Action, Action, Infallible>) {
 /// anyone out.
 fn action_row(a: Action) -> Row {
     Row::new(label(a))
-        .chevron(matches!(a, Action::ChangeProfile | Action::SignIn | Action::Settings | Action::SwitchUser | Action::AddUser))
+        .chevron(matches!(a, Action::ChangeProfile | Action::SignIn | Action::Settings | Action::SwitchUser | Action::AddUser | Action::Playlists))
         .destructive(matches!(a, Action::SignOut))
 }
 
@@ -393,6 +397,7 @@ impl AccountMenuScreen {
             Action::SendDiagnostics => LoopReq::AccountSendDiagnostics,
             Action::SwitchUser => LoopReq::AccountSwitchUser,
             Action::AddUser => LoopReq::AccountAddUser,
+            Action::Playlists => LoopReq::AccountPlaylists,
         });
         if let Some(req) = req {
             fx.push(Fx::App(AppFx::Loop(req)));
@@ -1039,21 +1044,21 @@ mod tests {
 
     /// Signed in to Jellyfin the menu is that user's: headed "name · server", *Switch user* only
     /// when someone else is kept to switch to, *Add user*, then *Sign out of name* (never where focus
-    /// opens), Settings. Plex's *Change profile* and *Sign in* are never offered.
+    /// opens), Settings. Playlists opens first. Plex's *Change profile* and *Sign in* are never offered.
     #[test]
     fn a_jellyfin_user_gets_their_own_menu() {
         let (header, form) = jellyfin_form(&jf(true), false);
         assert_eq!(header, "Sam \u{b7} Living Room");
-        assert_eq!(ids(form), [Action::SwitchUser, Action::AddUser, Action::SignOut, Action::Settings]);
+        assert_eq!(ids(form), [Action::Playlists, Action::SwitchUser, Action::AddUser, Action::SignOut, Action::Settings]);
         let (_, form) = jellyfin_form(&jf(false), false);
         let mut t = FormTable::<Action, Action, Infallible>::new(crate::screens::registry::BAND);
         t.set(form, None);
         let rows: Vec<Action> = (0..t.table.n_rows() as usize).filter_map(|i| t.id_at(i).copied()).collect();
-        assert_eq!(rows, [Action::AddUser, Action::SignOut, Action::Settings], "nobody else to switch to");
+        assert_eq!(rows, [Action::Playlists, Action::AddUser, Action::SignOut, Action::Settings], "nobody else to switch to");
         let sign_out = t.index_of_key(Action::SignOut.key()).unwrap();
         let label = t.table.sections.iter().flat_map(|s| s.rows.iter()).nth(sign_out).map(|r| r.label.clone());
         assert_eq!(label.as_deref(), Some("Sign out of Sam"));
-        assert_eq!(t.opening_key(), Some(Action::AddUser.key()));
+        assert_eq!(t.opening_key(), Some(Action::Playlists.key()));
 
         let acc = Session::default().account(None);
         let inputs = AccountInputs::of(&acc, false, Some(jf(true)));
@@ -1066,7 +1071,7 @@ mod tests {
     fn the_jellyfin_rows_are_loop_requests() {
         let mut menu = AccountMenuScreen::new(EntryId(0));
         menu.form.set(jellyfin_form(&jf(true), false).1, None);
-        for (action, want) in [(Action::SwitchUser, LoopReq::AccountSwitchUser), (Action::AddUser, LoopReq::AccountAddUser)] {
+        for (action, want) in [(Action::Playlists, LoopReq::AccountPlaylists), (Action::SwitchUser, LoopReq::AccountSwitchUser), (Action::AddUser, LoopReq::AccountAddUser)] {
             let mut out = Vec::new();
             let mut present = nj_machine::present::Present::new();
             let mut fx = Effects::<MenuHost>::new(&mut out, nj_machine::machine::MachineId::Session, &mut present);

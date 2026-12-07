@@ -757,7 +757,24 @@ impl RouteLayout {
     /// to every route — so a retune of the copy column slides the content column and resizes it,
     /// and changes nothing else.
     pub(crate) fn screen_with_copy_w(copy_w: f32) -> Self {
-        let top = SAFE.y + TOP_INSET;
+        Self::columns(copy_w, SAFE.y + TOP_INSET)
+    }
+
+    /// The same two columns for a route PAGE drawn under the tab bar (Playlists' table pages).
+    ///
+    /// `screen` measures its top from the safe area, which is right for a route that owns the
+    /// whole frame and wrong under the bar: [`TOP_INSET`] then clears the bar's bottom edge by a
+    /// few pixels, and the title and first section label read as part of the chrome. Under the bar
+    /// the frame starts one `space::LG` below [`widgets::TOP_BAR_BOTTOM`] — the anchor the
+    /// Library's pinned header and the Playlists poster header already use — so moving between a
+    /// poster page and a table page leaves the header where it was.
+    ///
+    /// [`widgets::TOP_BAR_BOTTOM`]: crate::ui::widgets::TOP_BAR_BOTTOM
+    pub(crate) fn below_tab_bar() -> Self {
+        Self::columns(NARRATIVE_W, crate::ui::widgets::TOP_BAR_BOTTOM + theme::space::LG)
+    }
+
+    fn columns(copy_w: f32, top: f32) -> Self {
         let bottom = SAFE.y + SAFE.h;
         let narrative = Rect::new(SAFE.x, top, copy_w, bottom - top);
         let content_x = narrative.x + narrative.w + COLUMN_GAP;

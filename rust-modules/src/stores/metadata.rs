@@ -207,6 +207,7 @@ pub(crate) enum MetadataCmd {
 /// the tracker's admission ledger (`metadata::record::Tracker`) lives on this same adapter, so
 /// rotating it on every `Clear` would also drop replay's in-flight bookkeeping.
 pub(crate) struct MetadataStore {
+    subtitle_updates: Vec<crate::metadata::subtitle_download::Pending>,
     state: crate::metadata::MetadataState,
     adapter: Arc<crate::metadata::MetadataAdapter>,
     notice_gen: AtomicU32,
@@ -216,6 +217,7 @@ pub(crate) struct MetadataStore {
 impl Default for MetadataStore {
     fn default() -> Self {
         Self {
+            subtitle_updates: Vec::new(),
             state: Default::default(),
             adapter: Arc::new(Default::default()),
             notice_gen: AtomicU32::new(0),
@@ -225,6 +227,9 @@ impl Default for MetadataStore {
 }
 
 impl MetadataStore {
+    pub(crate) fn remote_subtitle(&mut self, command: crate::metadata::subtitle_download::Command) {
+        crate::metadata::subtitle_download::execute(command, &mut self.subtitle_updates);
+    }
     fn bump(&self) -> u32 {
         self.notice_dirty.store(true, Ordering::Relaxed);
         self.notice_gen.fetch_add(1, Ordering::Relaxed) + 1
@@ -271,6 +276,7 @@ impl MetadataStore {
     /// mirrors `PersonStore::run`/`SearchStore::run_with_directory`'s `Reset` arm.
     pub(crate) fn run(&mut self, cmd: MetadataCmd) -> bool {
         if matches!(&cmd, MetadataCmd::Reset) {
+            self.subtitle_updates.clear();
             self.adapter = Arc::new(Default::default());
         }
         let changed = crate::metadata::run(&mut self.state, &self.adapter, cmd);
@@ -295,7 +301,8 @@ impl MetadataStore {
 
     /// The async detail landing alone — `app/run.rs`'s own call site, pumped before season.
     pub(crate) fn pump_detail_with_gate(&mut self, gate: &nj_machine::landgate::Gate) -> bool {
-        let changed = crate::metadata::pump_detail_with_gate(&mut self.state, &self.adapter, gate);
+        let detail = crate::metadata::pump_detail_with_gate(&mut self.state, &self.adapter, gate);
+        let changed = crate::metadata::subtitle_download::pump(&mut self.subtitle_updates, &mut self.state) || detail;
         if changed { self.bump(); }
         changed
     }

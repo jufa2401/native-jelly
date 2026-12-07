@@ -317,4 +317,27 @@ mod tests {
         assert!(requests[4].contains("/library/sections/2/firstCharacter?type=4"));
         server.join().unwrap();
     }
+
+    /// A Jellyfin library that is neither films nor shows (Home Videos, Music Videos, mixed)
+    /// arrives as an assorted movie section; it is projected to its own type so it does not ride
+    /// the Movies pill, and a real movie or TV library keeps its type.
+    #[test]
+    fn a_library_that_is_neither_films_nor_shows_projects_to_others() {
+        let view = |id: &str, t: Option<&str>| crate::jf::models::BaseItemDto { id: id.into(), name: id.into(),
+            kind: "CollectionFolder".into(), collection_type: t.map(Into::into), ..Default::default() };
+        let mc = crate::catalog::MediaContainer {
+            directory: [("aaaaaaaaaaaaa000000000000000000a", Some("movies")), ("bbbbbbbbbbbbb000000000000000000b", Some("tvshows")),
+                ("ccccccccccccc000000000000000000c", Some("homevideos")), ("ddddddddddddd000000000000000000d", Some("musicvideos")),
+                ("eeeeeeeeeeeee000000000000000000e", None)]
+                .into_iter().filter_map(|(id, t)| crate::jf::convert::section(&view(id, t))).collect(),
+            ..Default::default()
+        };
+        let kinds: Vec<SecKind> = project_sections(&mc).into_iter().map(|(_, _, kind, _)| kind).collect();
+        assert_eq!(kinds, [SecKind::Movie, SecKind::Show, SecKind::Other, SecKind::Other, SecKind::Other]);
+        for kind in SecKind::ALL {
+            assert_eq!(SecKind::from_wire(kind.wire()), Some(kind), "a remembered library keeps its type");
+            assert_eq!(SecKind::ALL[kind.index()], kind);
+        }
+        assert_eq!(TAB_KINDS, SecKind::ALL, "every type can have a pill");
+    }
 }

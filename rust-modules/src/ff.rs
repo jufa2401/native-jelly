@@ -3409,21 +3409,36 @@ fn vp9_packet_to_frame(pkt: &[u8], key: bool, out: &mut Vec<u8>) -> bool {
     key
 }
 
-/// Parse an avcC (H264) / hvcC (HEVC) extradata record into a ready-to-prepend Annex-B
-/// parameter-set blob (VPS/SPS/PPS with 4-byte start codes) + the NAL length-prefix size.
-/// (Ported from the retired mkv.rs demuxer) — the format the Starfish decoder wants.
-unsafe fn parse_extradata(ed: *const u8, len: usize, is_hevc: bool) -> (Vec<u8>, usize) {
+/// How a demuxed H.264 / HEVC packet separates its NAL units, as its codec parameters say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NalFraming {
+    /// Each NAL behind a big-endian length of this many bytes: the stream has an avcC / hvcC
+    /// record (MP4, Matroska).
+    Length(usize),
+    /// Each NAL behind a start code: no avcC / hvcC record, which is how libavformat delivers
+    /// MPEG-TS (a Live TV channel) and a raw elementary stream.
+    AnnexB,
+}
+
+/// Parse the codec parameters' extradata into a ready-to-prepend Annex-B parameter-set blob
+/// (VPS/SPS/PPS with 4-byte start codes) and the packets' [`NalFraming`]. An avcC (H264) / hvcC
+/// (HEVC) record means length-prefixed packets (ported from the retired mkv.rs demuxer); anything
+/// else, including none, means Annex-B packets, whose own parameter sets (if the extradata holds
+/// any) are kept for the keyframes that do not repeat them. The blob is the format the Starfish
+/// decoder wants.
+unsafe fn parse_extradata(ed: *const u8, len: usize, is_hevc: bool) -> (Vec<u8>, NalFraming) {
     let mut blob = Vec::new();
-    if ed.is_null() || len < 7 {
-        return (blob, 4);
+    if ed.is_null() || len == 0 {
+        return (blob, NalFraming::AnnexB);
     }
     let e = std::slice::from_raw_parts(ed, len);
+    let record = if is_hevc { len >= 23 && e[0] == 1 } else { len >= 7 && e[0] == 1 };
+    if !record {
+        return (annexb_parameter_sets(e, is_hevc), NalFraming::AnnexB);
+    }
     let sc = [0u8, 0, 0, 1];
     if is_hevc {
         // HEVCDecoderConfigurationRecord: ver@0==1, nal_len@21, numArrays@22, arrays@23.
-        if len < 23 || e[0] != 1 {
-            return (blob, 4);
-        }
         let nls = (e[21] & 3) as usize + 1;
         let narr = e[22] as usize;
         let mut p = 23usize;
@@ -3453,12 +3468,9 @@ unsafe fn parse_extradata(ed: *const u8, len: usize, is_hevc: bool) -> (Vec<u8>,
                 p += nl;
             }
         }
-        (blob, nls)
+        (blob, NalFraming::Length(nls))
     } else {
         // AVCDecoderConfigurationRecord: ver@0==1, nal_len@4, SPS list @5, then PPS list.
-        if e[0] != 1 {
-            return (blob, 4);
-        }
         let nls = (e[4] & 3) as usize + 1;
         let nsps = (e[5] & 0x1f) as usize;
         let mut p = 6usize;
@@ -3492,8 +3504,60 @@ unsafe fn parse_extradata(ed: *const u8, len: usize, is_hevc: bool) -> (Vec<u8>,
                 p += nl;
             }
         }
-        (blob, nls)
+        (blob, NalFraming::Length(nls))
     }
+}
+
+/// The parameter sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS) among Annex-B `bytes`, each behind a
+/// four-byte start code; nothing when `bytes` is not Annex-B.
+fn annexb_parameter_sets(bytes: &[u8], is_hevc: bool) -> Vec<u8> {
+    let mut blob = Vec::new();
+    for nal in nal_units(bytes, NalFraming::AnnexB) {
+        let keep = if is_hevc { matches!((nal[0] >> 1) & 0x3f, 32..=34) } else { matches!(nal[0] & 0x1f, 7 | 8) };
+        if keep {
+            blob.extend_from_slice(&[0, 0, 0, 1]);
+            blob.extend_from_slice(nal);
+        }
+    }
+    blob
+}
+
+/// The NAL units of one packet, in order, without their length prefixes or start codes. A
+/// length that runs past the packet ends the walk ([`nal_end`]); Annex-B bytes ahead of the first
+/// start code are not a NAL, and the zero bytes that pad a NAL before the next start code are not
+/// part of it.
+fn nal_units(d: &[u8], framing: NalFraming) -> impl Iterator<Item = &[u8]> {
+    let mut i = match framing {
+        NalFraming::Length(_) => 0,
+        NalFraming::AnnexB => annexb_start(d, 0).map_or(d.len(), |(at, prefix)| at + prefix),
+    };
+    std::iter::from_fn(move || match framing {
+        NalFraming::Length(nls) => {
+            if nls == 0 || i + nls > d.len() {
+                return None;
+            }
+            let nl = d[i..i + nls].iter().fold(0usize, |nl, &b| (nl << 8) | b as usize);
+            let start = i + nls;
+            let end = nal_end(start, nl, d.len())?;
+            i = end;
+            Some(&d[start..end])
+        }
+        NalFraming::AnnexB => loop {
+            if i >= d.len() {
+                return None;
+            }
+            let start = i;
+            let (end, next) = annexb_start(d, start).map_or((d.len(), d.len()), |(at, prefix)| (at, at + prefix));
+            i = next;
+            let mut end = end;
+            while end > start && d[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > start {
+                return Some(&d[start..end]);
+            }
+        },
+    })
 }
 
 static SEI_STRIPPED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -3780,7 +3844,7 @@ impl Keyframe {
 unsafe fn packet_to_annexb(
     data: *const u8,
     size: usize,
-    nls: usize,
+    framing: NalFraming,
     is_hevc: bool,
     dv_p7: &mut DvP7Conversion,
     container_key: bool,
@@ -3788,24 +3852,15 @@ unsafe fn packet_to_annexb(
     out: &mut Vec<u8>,
 ) -> Keyframe {
     out.clear();
-    if data.is_null() || size < nls + 1 {
+    if data.is_null() || size == 0 {
         return Keyframe::No;
     }
     let d = std::slice::from_raw_parts(data, size);
     // pass 1: is this AU a keyframe, and which kind?
     let mut is_key = Keyframe::No;
     let mut in_band_sps = false;
-    let mut i = 0usize;
-    while i + nls <= size {
-        let mut nl = 0usize;
-        for k in 0..nls {
-            nl = (nl << 8) | d[i + k] as usize;
-        }
-        i += nls;
-        if nal_end(i, nl, size).is_none() {
-            break;
-        }
-        let b0 = d[i];
+    for nal in nal_units(d, framing) {
+        let b0 = nal[0];
         let class = if is_hevc {
             // An IRAP picture's VCL NALs all share one type (HEVC 7.4.2.2), so the first IRAP NAL
             // names the picture. Only an IDR (19, 20) is `Clean`: a CRA or BLA (16 to 18, 21) and the
@@ -3822,14 +3877,13 @@ unsafe fn packet_to_annexb(
                 (b0 & 0x1f) == 5
                     || ((container_key || in_band_sps)
                         && (b0 & 0x1f) == 1
-                        && h264_slice_is_intra(&d[i..i + nl])),
+                        && h264_slice_is_intra(nal)),
             )
         };
         if class.is_key() {
             is_key = class;
             break;
         }
-        i += nl;
     }
     if is_key.is_key() {
         out.extend_from_slice(param);
@@ -3837,17 +3891,8 @@ unsafe fn packet_to_annexb(
     // pass 2: emit each NAL as 00 00 00 01 + bytes, dropping per-frame HDR10+ SEI (HEVC) and, on a
     // converted Dolby Vision Profile 7, the enhancement layer (its RPUs are rewritten instead)
     let sc = [0u8, 0, 0, 1];
-    let mut i = 0usize;
-    while i + nls <= size {
-        let mut nl = 0usize;
-        for k in 0..nls {
-            nl = (nl << 8) | d[i + k] as usize;
-        }
-        i += nls;
-        let Some(end) = nal_end(i, nl, size) else {
-            break;
-        };
-        let nal = &d[i..end];
+    for nal in nal_units(d, framing) {
+        let nl = nal.len();
         if is_hevc && dv_p7.enabled {
             if is_dv_enhancement_layer(nal) {
                 dv_p7.el_dropped += 1;
@@ -3857,7 +3902,6 @@ unsafe fn packet_to_annexb(
                         "ff: dropped DV enhancement-layer NAL #{n} ({nl} bytes)"
                     ));
                 }
-                i += nl;
                 continue;
             }
             if ((nal[0] >> 1) & 0x3f) == HEVC_NAL_DV_RPU {
@@ -3884,7 +3928,6 @@ unsafe fn packet_to_annexb(
                         }
                     }
                 }
-                i += nl;
                 continue;
             }
         }
@@ -3904,7 +3947,6 @@ unsafe fn packet_to_annexb(
                             nal = &rewritten;
                         }
                         _ => {
-                            i += nl;
                             continue;
                         }
                     }
@@ -3913,7 +3955,6 @@ unsafe fn packet_to_annexb(
         }
         out.extend_from_slice(&sc);
         out.extend_from_slice(nal);
-        i += nl;
     }
     is_key
 }
@@ -3983,7 +4024,7 @@ fn dts_core_channels(core: &[u8]) -> Option<u32> {
 /// spdif muxer writes and dts_restore_plus's passthrough feeds LG's PCM input. A receiver on S/PDIF
 /// or ARC sees the original DTS bitstream; nothing is decoded. `None` when the core is not 48 kHz,
 /// has an unusual block count, or does not fit its period (a 1536 kb/s core needs 2044 of 2040 bytes).
-fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
+fn dts_iec61937<'a>(core: &[u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     if core.len() < 9 || core[..4] != [0x7f, 0xfe, 0x80, 0x01] || (core[8] >> 2) & 0x0f != 13 {
         return None;
     }
@@ -3991,14 +4032,17 @@ fn dts_iec61937(core: &[u8]) -> Option<Vec<u8>> {
     let kind: u16 = match blocks { 16 => 0x0b, 32 => 0x0c, 64 => 0x0d, _ => return None };
     let period = blocks << 7;
     let len = core.len();
-    if len + (len & 1) > period - 8 {
+    let padded_len = len + (len & 1);
+    if padded_len > period - 8 {
         return None;
     }
-    let mut out = vec![0u8; period];
+    out.resize(period, 0);
+    // A shorter frame can leave bytes from the previous payload in the carrier padding.
+    out[8 + padded_len..].fill(0);
     out[..2].copy_from_slice(&0xf872u16.to_le_bytes());
     out[2..4].copy_from_slice(&0x4e1fu16.to_le_bytes());
     out[4..6].copy_from_slice(&kind.to_le_bytes());
-    out[6..8].copy_from_slice(&(((len + 1) & !1) as u16 * 8).to_le_bytes());
+    out[6..8].copy_from_slice(&(padded_len as u16 * 8).to_le_bytes());
     for (i, pair) in core.chunks(2).enumerate() {
         out[8 + 2 * i] = pair.get(1).copied().unwrap_or(0);
         out[9 + 2 * i] = pair[0];
@@ -4039,17 +4083,41 @@ mod dts_core_tests {
         core[4] = 0xfc; core[5] = 0x3c; // NBLKS=15 -> 16 blocks
         core[8] = 13 << 2;
         core[1002] = 0xab;
-        let out = super::dts_iec61937(&core).unwrap();
+        let mut scratch = Vec::new();
+        let out = super::dts_iec61937(&core, &mut scratch).unwrap();
         assert_eq!(out.len(), 2048);
         assert_eq!(out[..8], [0x72, 0xf8, 0x1f, 0x4e, 0x0b, 0x00, 0x60, 0x1f]);
         assert_eq!(out[8..12], [0xfe, 0x7f, 0x01, 0x80]);
         assert_eq!((out[8 + 1002], out[9 + 1002]), (0, 0xab));
         assert!(out[8 + 1004..].iter().all(|b| *b == 0));
-        assert!(super::dts_iec61937(&vec![0u8; 2041]).is_none());
+        assert!(super::dts_iec61937(&vec![0u8; 2041], &mut scratch).is_none());
         let mut big = core.clone(); big.resize(2041, 0);
-        assert!(super::dts_iec61937(&big).is_none(), "1536 kb/s cores do not fit");
+        assert!(super::dts_iec61937(&big, &mut scratch).is_none(), "1536 kb/s cores do not fit");
         let mut khz44 = core.clone(); khz44[8] = 12 << 2;
-        assert!(super::dts_iec61937(&khz44).is_none());
+        assert!(super::dts_iec61937(&khz44, &mut scratch).is_none());
+    }
+
+    #[test]
+    fn reused_iec61937_buffer_clears_padding_when_payload_or_period_changes() {
+        let mut scratch = Vec::new();
+        let mut frame = vec![0xa5; 7000];
+        frame[..9].copy_from_slice(&[0x7f, 0xfe, 0x80, 0x01, 0xfc, 0xfc, 0, 0, 13 << 2]);
+        assert_eq!(super::dts_iec61937(&frame, &mut scratch).unwrap().len(), 8192);
+        let allocation = scratch.as_ptr();
+
+        for (block_bits, len, period, kind) in [
+            (0xfc, 1003, 8192, 0x0d), (0x3c, 1004, 2048, 0x0b), (0x7c, 999, 4096, 0x0c),
+        ] {
+            frame[5] = block_bits;
+            let burst = super::dts_iec61937(&frame[..len], &mut scratch).unwrap();
+            assert_eq!(burst.len(), period);
+            assert_eq!(burst.as_ptr(), allocation);
+            assert_eq!(burst[4], kind);
+            let end = 8 + len.next_multiple_of(2);
+            assert_eq!(burst[end - 1], 0xa5);
+            if len % 2 == 1 { assert_eq!(burst[end - 2], 0); }
+            assert!(burst[end..].iter().all(|&b| b == 0));
+        }
     }
 
     fn core() -> Vec<u8> {
@@ -4206,8 +4274,9 @@ fn annexb_start(data: &[u8], from: usize) -> Option<(usize, usize)> {
 }
 
 /// Validate an MPEG-TS H.264 packet as Annex-B, retain its in-band SPS/PPS and prepend whichever
-/// set is missing on an IDR. The progressive demuxer cannot be reused here: it interprets the
-/// first `00 00 00 01` as an AVCC length of one and corrupts the access unit.
+/// set is missing on an IDR. The progressive demuxer's `packet_to_annexb` reads Annex-B too
+/// ([`NalFraming::AnnexB`]), but it prepends the parameter sets the codec parameters held when
+/// the stream opened; this one keeps the latest in-band pair, which an HLS ladder can change.
 fn ts_h264_access_unit(
     data: &[u8],
     params: &mut H264ParamSets,
@@ -9558,6 +9627,8 @@ pub(crate) fn demux(
                     (*stream_codecpar(*streams.add(ai as usize))).codec_id
                 )).to_bytes() == b"dts";
                 let dts_iec = dts_audio && dts_iec;
+                // The audio queue copies each burst before the next packet reuses this buffer.
+                let mut dts_burst_buf = Vec::new();
                 // Lossless audio: the engine declared AC3 PLUS; feed silent E-AC-3 and queue the
                 // DTS-HD frames for player::es_carrier's ES-renderer swap.
                 let es_carrier = dts_iec && crate::player::es_carrier::on();
@@ -9741,8 +9812,8 @@ pub(crate) fn demux(
                 let mut dv_conversion = DvP7Conversion::new(dv_p7);
                 let is_av1 = framing == VideoFraming::Av1;
                 let is_vp9 = framing == VideoFraming::Vp9;
-                let (param_blob, nal_len_size) = if is_av1 || is_vp9 {
-                    (Vec::new(), 0)
+                let (param_blob, nal_framing) = if is_av1 || is_vp9 {
+                    (Vec::new(), NalFraming::AnnexB)
                 } else {
                     parse_extradata(
                         (*vcp).extradata,
@@ -9775,9 +9846,9 @@ pub(crate) fn demux(
                 // cannot outlive it.
                 *SHARED.container_hdr.lock().unwrap() = if is_vp9 { Some(container_hdr(vcp)) } else { None };
                 crate::player::log(&format!(
-                    "ff: param_sets={} bytes nal_len={} is_hevc={} is_av1={} is_vp9={} av1_cfg={}B",
+                    "ff: param_sets={} bytes nal_framing={:?} is_hevc={} is_av1={} is_vp9={} av1_cfg={}B",
                     param_blob.len(),
-                    nal_len_size,
+                    nal_framing,
                     is_hevc,
                     is_av1,
                     is_vp9,
@@ -9899,7 +9970,7 @@ pub(crate) fn demux(
                             packet_to_annexb(
                                 (*pkt).data,
                                 (*pkt).size.max(0) as usize,
-                                nal_len_size,
+                                nal_framing,
                                 is_hevc,
                                 &mut dv_conversion,
                                 (*pkt).flags & AV_PKT_FLAG_KEY != 0,
@@ -10087,9 +10158,9 @@ pub(crate) fn demux(
                             } else {
                                 None
                             };
-                        let dts_burst: Option<Vec<u8>> = match dts_core.as_deref() {
+                        let dts_burst = match dts_core.as_deref() {
                             Some(core) if dts_iec => {
-                                let Some(burst) = dts_iec61937(core) else {
+                                let Some(burst) = dts_iec61937(core, &mut dts_burst_buf) else {
                                     crate::player::log("ff: DTS core does not fit an IEC 61937 burst; refusing audio feed");
                                     if headroom.first_audio_ns.is_none() {
                                         // An unsupported source, not decoder evidence: the open
@@ -10110,7 +10181,7 @@ pub(crate) fn demux(
                             None
                         } else if let Some(framed) = framed.as_deref() {
                             Some(framed)
-                        } else if let Some(burst) = dts_burst.as_deref() {
+                        } else if let Some(burst) = dts_burst {
                             Some(burst)
                         } else if let Some(core) = dts_core.as_deref() {
                             Some(core)

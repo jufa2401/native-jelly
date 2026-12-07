@@ -332,7 +332,7 @@ impl LibraryType {
     /// The TYPE menu's rows for a section of `kind`, in menu order.
     pub(crate) fn offered(kind: SecKind) -> &'static [LibraryType] {
         match kind {
-            SecKind::Movie => &[Self::Primary, Self::Collections],
+            SecKind::Movie | SecKind::Other => &[Self::Primary, Self::Collections],
             SecKind::Show => &[Self::Primary, Self::Seasons, Self::Episodes, Self::Collections],
         }
     }
@@ -347,6 +347,7 @@ impl LibraryType {
     pub(crate) fn menu_title(self, kind: SecKind, assorted: bool) -> &'static str {
         match (self, kind) {
             (Self::Primary, SecKind::Movie) if assorted => nj_platform::i18n::msg::browse_library_all(),
+            (Self::Primary, SecKind::Other) => nj_platform::i18n::msg::browse_library_all(),
             _ => self.title(kind),
         }
     }
@@ -355,6 +356,7 @@ impl LibraryType {
         match (self, kind) {
             (Self::Primary, SecKind::Movie) => nj_platform::i18n::msg::browse_kind_movies_in(locale),
             (Self::Primary, SecKind::Show) => nj_platform::i18n::msg::browse_kind_tv_shows_in(locale),
+            (Self::Primary, SecKind::Other) => nj_platform::i18n::msg::browse_library_all_in(locale),
             (Self::Seasons, _) => nj_platform::i18n::msg::browse_kind_seasons_in(locale),
             (Self::Episodes, _) => nj_platform::i18n::msg::browse_kind_episodes_in(locale),
             (Self::Collections, _) => nj_platform::i18n::msg::browse_kind_collections_in(locale),
@@ -368,6 +370,7 @@ impl LibraryType {
         match (self, kind) {
             (Self::Primary, SecKind::Movie) => nj_platform::i18n::msg::browse_library_no_movies(library),
             (Self::Primary, SecKind::Show) => nj_platform::i18n::msg::browse_library_no_shows(library),
+            (Self::Primary, SecKind::Other) => nj_platform::i18n::msg::browse_library_no_videos(library),
             (Self::Seasons, _) => nj_platform::i18n::msg::browse_library_no_seasons(library),
             (Self::Episodes, _) => nj_platform::i18n::msg::browse_library_no_episodes(library),
             (Self::Collections, _) => nj_platform::i18n::msg::browse_library_no_collections(library),
@@ -379,7 +382,7 @@ impl LibraryType {
     /// one, and still are; a TV library's shows name `type=2` explicitly, as they always did.
     pub(crate) fn plex_type(self, kind: SecKind) -> Option<i64> {
         match (self, kind) {
-            (Self::Primary, SecKind::Movie) => None,
+            (Self::Primary, SecKind::Movie | SecKind::Other) => None,
             (Self::Primary, SecKind::Show) => Some(2),
             (Self::Seasons, _) => Some(3),
             (Self::Episodes, _) => Some(4),
@@ -2746,6 +2749,10 @@ fn project_sections(mc: &crate::catalog::MediaContainer) -> Vec<Discovered> {
         .iter()
         .filter_map(|d| {
             let kind = SecKind::from_wire(&d.kind)?; // a type this product has no level for at all
+            // A library that holds more than films or shows (Jellyfin's mixed, Home Videos and
+            // Music Videos) reaches here under the movie kind, so it browses like one; its TAB is
+            // its own, so it does not ride the Movies pill beside real film libraries.
+            let kind = if d.assorted && kind == SecKind::Movie { SecKind::Other } else { kind };
             d.key
                 .parse::<i64>()
                 .ok()
@@ -2775,13 +2782,33 @@ pub(crate) type Discovered = (i64, String, SecKind, bool);
 /// grid an artist opens the movie detail page, which has nothing to play, so the pill led to a dead
 /// end that looked like a feature. Re-add a variant here in the commit that builds its level, not
 /// before — the projection is ready for it and needs no change.
+///
+/// **`Other` is the one addition, and it has a level:** a library Jellyfin types as neither films
+/// nor shows (mixed, Home Videos, Music Videos — [`crate::catalog::LibrarySection::assorted`]).
+/// Its items are films and plain videos that open and play like films, so it browses exactly as a
+/// movie library does; the variant exists so its tab is *Others* rather than the Movies pill
+/// (owner request, 2026-12-07: "if any library type is not movies or tv shows i want them to be
+/// shown in others library on the header").
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SecKind {
     Movie,
     Show,
+    Other,
 }
 
 impl SecKind {
+    /// Every type, in strip order: the tab projection lists its pills in this order.
+    pub(crate) const ALL: [SecKind; 3] = [SecKind::Movie, SecKind::Show, SecKind::Other];
+
+    /// This type's slot in a per-type table, the position in [`Self::ALL`].
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            SecKind::Movie => 0,
+            SecKind::Show => 1,
+            SecKind::Other => 2,
+        }
+    }
+
     /// The wire's `Directory.type`, or `None` for a type this product draws no level for —
     /// `artist`, `photo`, and everything else PMS can serve. See the type's own doc: this returning
     /// `None` is what keeps an unplayable library out of the strip, the Sources panel and the grid
@@ -2790,6 +2817,8 @@ impl SecKind {
         match s {
             "movie" => Some(SecKind::Movie),
             "show" => Some(SecKind::Show),
+            // Never on a server's wire: only this app's own remembered-library record writes it.
+            "other" => Some(SecKind::Other),
             _ => None,
         }
     }
@@ -2801,6 +2830,7 @@ impl SecKind {
         match self {
             SecKind::Movie => "movie",
             SecKind::Show => "show",
+            SecKind::Other => "other",
         }
     }
     /// The same thing as a standalone label ("Films"), for a row whose count has not landed yet.
@@ -2808,6 +2838,7 @@ impl SecKind {
         match self {
             SecKind::Movie => nj_platform::i18n::msg::browse_kind_films(),
             SecKind::Show => nj_platform::i18n::msg::browse_kind_tv_shows_sentence(),
+            SecKind::Other => nj_platform::i18n::msg::browse_kind_others_sentence(),
         }
     }
 }
@@ -2826,7 +2857,7 @@ pub(crate) const PLAYS_SORT_KEY: &str = "viewCount";
 /// rather than silently inheriting `true`.
 fn kind_offers_plays_sort(kind: SecKind) -> bool {
     match kind {
-        SecKind::Movie | SecKind::Show => true,
+        SecKind::Movie | SecKind::Show | SecKind::Other => true,
     }
 }
 
@@ -2904,7 +2935,7 @@ fn activate_source_of(_i: usize) {
 
 /// Every type this product has a pill for, in strip order. A pill is only DRAWN when the
 /// favourite set can fill it — see [`tab_kinds`] — so this is the vocabulary, not the strip.
-pub(crate) const TAB_KINDS: [SecKind; 2] = [SecKind::Movie, SecKind::Show];
+pub(crate) const TAB_KINDS: [SecKind; 3] = SecKind::ALL;
 
 // ---- favourites: the ONE control, it governs the WHOLE APP, and it is PER PROFILE ------------
 //
@@ -3014,6 +3045,7 @@ fn count_line(count: i64, kind: SecKind, assorted: bool) -> String {
         match kind {
             SecKind::Movie => nj_platform::i18n::msg::browse_person_films(count),
             SecKind::Show => nj_platform::i18n::msg::browse_person_shows(count),
+            SecKind::Other => nj_platform::i18n::msg::browse_search_items(count),
         }
     } else {
         kind.plural().to_string()

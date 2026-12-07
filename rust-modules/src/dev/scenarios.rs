@@ -2014,16 +2014,12 @@ pub(crate) fn nav_osc_tick(app: &mut App, now: u32) {
             AppArg::Content(_) => crate::app::bridge::nav_pop(&mut app.pages),
             AppArg::Home => {
                 if let Some(kind) = app.bridge.browse_directory().tab_kind(0) {
-                    let tab = match kind {
-                        crate::stores::browse::SecKind::Show => HomeTab::Shows,
-                        _ => HomeTab::Movies,
-                    };
+                    let tab = HomeTab::library(kind);
                     crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None, None);
                 }
             }
             AppArg::Library => {
-                let origin = crate::app::chrome::pill_at(
-                    app.bridge.browse_directory(), 1);
+                let origin = app.bridge.strip_destination(1);
                 crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge,
                     HomeTab::Home, Some(origin), None);
             }
@@ -2219,10 +2215,7 @@ fn push_bench_open(app: &mut App, target: bench::PushTarget) -> bench::PushTarge
         }
         bench::PushTarget::Library => {
             if let Some(kind) = app.bridge.browse_directory().tab_kind(0) {
-                let tab = match kind {
-                    crate::stores::browse::SecKind::Show => HomeTab::Shows,
-                    _ => HomeTab::Movies,
-                };
+                let tab = HomeTab::library(kind);
                 crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None, None);
             }
             bench::PushTarget::Library
@@ -2238,7 +2231,7 @@ fn push_bench_close(app: &mut App, opened: bench::PushTarget) {
             crate::app::bridge::nav_pop(&mut app.pages);
         }
         bench::PushTarget::Library => {
-            let origin = crate::app::chrome::pill_at(app.bridge.browse_directory(), 1);
+            let origin = app.bridge.strip_destination(1);
             crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(origin), None);
         }
     }

@@ -1,8 +1,8 @@
 //! **Audio & Subtitles** — the pre-play track chooser, a list under the Detail hero's
 //! *Audio & Subtitles* pill.
 //!
-//! The pill is drawn only while the loaded leaf has a file of its own and something to choose: more
-//! than one audio track, or any subtitle (`Detail::has_track_choice`). It opens this panel — the
+//! The pill is drawn when a leaf has tracks to choose or a Jellyfin file to search for subtitles.
+//! It opens this panel — the
 //! *Version* surface's object (`screens::versions`): a `Style::Compact` `TableView` on the panel
 //! ground, anchored to the pill that opened it by the rect on its [`TrackChoiceArg`].
 //!
@@ -24,10 +24,12 @@
 
 use std::borrow::Cow;
 use std::convert::Infallible;
+mod downloads;
+use downloads::{Button, Downloads};
 
 use crate::catalog::ServerId;
 use crate::metadata::{Detail, Stream, TrackChoice};
-use crate::screens::registry::{AppLike, AppMsg, PageMemory};
+use crate::screens::registry::{AppFx, AppLike, AppMsg, MetadataLike, PageMemory, PlayerLike, PlayerReq};
 use crate::ui::frame::Budget;
 use nj_machine::machine::{
     Canon, Cx, Delivery, Edge, Effects, EntryId, FocusKey, Fx, GroupId, Handled, InputKind,
@@ -38,13 +40,13 @@ use crate::ui::screen::{
     GroupSpec, Hover, HitSource, Placed, RenderStrategy, Screen, ScreenEvent, Scrim, Seat, Step,
     Stop,
 };
-use crate::ui::form::{Form, FormSection, FormTable, RowKey, RowKind};
+use crate::ui::form::{Form, FormSection, FormTable, RowKey, RowKeys, RowKind};
 use crate::ui::table::{Badge, Row};
 use crate::ui::{theme, Rect};
 
 /// The fields [`TrackChoiceScreen::write`] canonicalises, for the recorder's shape pin (§5.4).
 pub(crate) const SHAPE: [&str; 2] = [
-    "TrackChoiceScreen{arg:TrackChoiceArg{host:u32,sid:u32,rk:str,anchor:[u32;4]},part:str,rows:[{pick:Pick,label:str,detail:opt<str>,value:opt<str>,badges:[str],checked:bool}],sel:i32,table:TableViewMotion}",
+    "TrackChoiceScreen{arg:TrackChoiceArg{host:u32,sid:u32,rk:str,anchor:[u32;4],playing_part:opt<str>},part:str,rows:[{pick:Pick,label:str,detail:opt<str>,value:opt<str>,badges:[str],checked:bool}],downloads:opt<{selected:u32,preferred:opt<u32>,language_menu:tag8{closed,quick,index(u32,u32)},pending:bool,receipt:bool,available:opt<u64>,usable:bool,changed:bool,status:str,languages:[{code:str,name:str}],results:[{id:str,name:str,provider:str,format:str,language:str,forced:opt<bool>,match:bool,sdh:bool}]}>,sel:i32,table:TableViewMotion}",
     crate::ui::table::TableView::MOTION_SHAPE,
 ];
 
@@ -56,6 +58,8 @@ pub(crate) struct TrackChoiceArg {
     pub(crate) sid: ServerId,
     pub(crate) rk: String,
     pub(crate) anchor: [u32; 4],
+    /// Set when opened from the player's subtitle menu, which already owns track selection.
+    pub(crate) playing_part: Option<String>,
 }
 
 impl LogicalState for TrackChoiceArg {
@@ -64,6 +68,7 @@ impl LogicalState for TrackChoiceArg {
         for value in self.anchor {
             c.u32(value);
         }
+        c.option(self.playing_part.as_deref(), |c, p| { c.str(p); });
     }
     fn probe(&self, out: &mut String) {
         out.push_str("track_choice_arg");
@@ -102,6 +107,7 @@ pub(crate) enum Pick {
     SubtitleOff,
     /// This subtitle track (`Stream::id`).
     Subtitle(i64),
+    Remote(Button),
 }
 
 impl Pick {
@@ -113,6 +119,7 @@ impl Pick {
             Pick::SubtitleAuto => TrackChoice { subtitle: None, ..choice },
             Pick::SubtitleOff => TrackChoice { subtitle: Some(0), ..choice },
             Pick::Subtitle(id) => TrackChoice { subtitle: Some(id), ..choice },
+            Pick::Remote(_) => choice,
         }
     }
 
@@ -127,6 +134,7 @@ impl Pick {
             Pick::SubtitleAuto => c.u32(2),
             Pick::SubtitleOff => c.u32(3),
             Pick::Subtitle(id) => c.u32(4).u32(id as u32),
+            Pick::Remote(b) => c.u32(5).u32(b.key()),
         };
     }
 }
@@ -268,6 +276,13 @@ pub(crate) fn rows(d: &Detail) -> Vec<ChoiceRow> {
             checked: choice.subtitle == Some(s.id),
         });
     }
+    if crate::jf::convert::media_source_id(&d.part).is_some() {
+        out.push(ChoiceRow {
+            pick: Pick::Remote(Button::Open), key: Button::Open.key(),
+            label: nj_platform::i18n::msg::jellyfin_subtitles_title().into(),
+            server_text: false, detail: None, value: None, badges: Vec::new(), checked: false,
+        });
+    }
     out
 }
 
@@ -295,6 +310,8 @@ pub(crate) fn form_for(rows: &[ChoiceRow]) -> Form<Pick, Pick, Infallible> {
     for r in rows {
         if r.pick.is_audio() {
             audio = audio.item_keyed(r.pick, RowKey(r.key), RowKind::Choice, r.pick, row_for(r));
+        } else if matches!(r.pick, Pick::Remote(_)) {
+            subs = subs.item_keyed(r.pick, RowKey(r.key), RowKind::Button, r.pick, Row::new(&r.label));
         } else {
             subs = subs.item_keyed(r.pick, RowKey(r.key), RowKind::Choice, r.pick, row_for(r));
         }
@@ -313,6 +330,8 @@ pub(crate) struct TrackChoiceScreen {
     choice: TrackChoice,
     /// the rows the table was built from — the rebuild stamp
     rows: Vec<ChoiceRow>,
+    downloads: Option<Downloads>,
+    measured: std::cell::Cell<Option<(u32, Rect)>>,
     pub(crate) form: FormTable<Pick, Pick, Infallible>,
 }
 
@@ -324,6 +343,8 @@ impl TrackChoiceScreen {
             part: String::new(),
             choice: TrackChoice::default(),
             rows: Vec::new(),
+            downloads: None,
+            measured: std::cell::Cell::new(None),
             form: FormTable::new(crate::ui::table_screen::BAND_BASE),
         };
         screen.take(meta);
@@ -340,13 +361,19 @@ impl TrackChoiceScreen {
 
     /// Adopt the live item's rows; `true` when they changed.
     fn take(&mut self, meta: crate::metadata::MetadataView<'_>) -> bool {
+        if let Some(p) = &self.arg.playing_part {
+            self.part = p.clone();
+            return false;
+        }
         let (part, choice, next) = match self.live(meta) {
             Some(d) => (d.part.clone(), d.tracks, rows(d)),
             None => (String::new(), TrackChoice::default(), Vec::new()),
         };
+        let version_changed = self.part != part;
+        if version_changed { self.downloads = None; }
         self.part = part;
         self.choice = choice;
-        if next == self.rows {
+        if !version_changed && next == self.rows {
             return false;
         }
         self.rows = next;
@@ -363,18 +390,93 @@ impl TrackChoiceScreen {
     }
 
     fn rebuild(&mut self, select: Option<&Pick>) {
-        let form = form_for(&self.rows);
         self.form.table.compact = false;
-        self.form.set(form, select);
+        if let Some(d) = &self.downloads {
+            self.form.open(d.form(), select.or(d.selection().as_ref()));
+        } else {
+            self.form.set(form_for(&self.rows), select);
+        }
     }
 
     pub(crate) fn frame(&self, measure: &dyn nj_machine::machine::Measure) -> Rect {
+        let rev = self.form.table.layout_rev();
+        if let Some((_, r)) = self.measured.get().filter(|(previous, _)| *previous == rev) { return r; }
         let [x, y, w, h] = self.arg.anchor.map(f32::from_bits);
-        panel_at(Rect::new(x, y, w, h), self.form.table.measured_width(measure), self.form.table.measured_height())
+        let width = self.form.table.measured_width(measure).clamp(crate::ui::table::MENU_MIN_W, crate::ui::table::MENU_MAX_W);
+        self.form.table.fit_notes(width, measure);
+        let r = panel_at(Rect::new(x, y, w, h), width, self.form.table.measured_height());
+        self.measured.set(Some((rev, r)));
+        r
     }
 
     fn dismiss<H: AppLike>(&self, fx: &mut Effects<'_, H>) {
         fx.push(Fx::Nav(NavOp::Dismiss(self.entry)));
+    }
+
+    fn back<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        if let Some(d) = &mut self.downloads {
+            if let Some(opener) = d.back() {
+                self.rebuild(Some(&opener));
+            } else if self.arg.playing_part.is_some() {
+                self.dismiss(fx);
+            } else {
+                self.downloads = None;
+                self.rebuild(Some(&Pick::Remote(Button::Open)));
+            }
+            fx.invalidate(nj_machine::present::Provenance::Input);
+        } else {
+            self.dismiss(fx);
+        }
+    }
+
+    fn target(&self) -> crate::jf::subtitles::Target {
+        crate::jf::subtitles::Target { sid: self.arg.sid, rk: self.arg.rk.clone(), part: self.part.clone() }
+    }
+
+    /// The provider can report success a tick before Metadata publishes the new track.
+    /// Enable the action only when the normal track chooser can resolve this file and id.
+    fn update_offer<H: MetadataLike + PlayerLike>(&mut self, cx: &Cx<'_, H>) -> bool {
+        let Some(d) = &self.downloads else { return false };
+        let (Some(id), Some(target)) = (d.available, d.target()) else { return false };
+        let same_file = target.sid == self.arg.sid && target.rk == self.arg.rk && target.part == self.part;
+        let usable = same_file && if self.arg.playing_part.is_some() {
+            H::metadata(cx).playing().is_some_and(|p|
+                crate::appkit::track_menu::downloaded_subtitle_index(
+                    p, target, id, crate::route::is_transcoding(H::session(cx))
+                ).is_some()
+            )
+        } else {
+            self.live(H::metadata(cx)).is_some_and(|detail| detail.part == target.part
+                && detail.subs.iter().any(|s| s.id == id && s.external))
+                && self.rows.iter().any(|r| r.pick == Pick::Subtitle(id))
+        };
+        let d = self.downloads.as_mut().unwrap();
+        let changed = usable != d.usable;
+        d.usable = usable;
+        changed
+    }
+
+    fn remote<H: AppLike>(&mut self, button: Button, fx: &mut Effects<'_, H>) {
+        if button == Button::Back { self.back(fx); return; }
+        if self.part.is_empty() { return; }
+        let target = self.target();
+        if button == Button::Use {
+            let Some(stream_id) = self.downloads.as_ref()
+                .filter(|d| d.usable && d.target() == Some(&target)).and_then(|d| d.available) else { return };
+            if self.arg.playing_part.is_some() {
+                fx.push(Fx::App(AppFx::Player(PlayerReq::UseDownloadedSubtitle { target, stream_id })));
+            } else {
+                let pick = Pick::Subtitle(stream_id);
+                self.choose(pick, fx);
+                self.downloads = None;
+                self.rebuild(Some(&pick));
+            }
+            fx.invalidate(nj_machine::present::Provenance::Input);
+            return;
+        }
+        self.downloads.get_or_insert_with(Downloads::default).press(button, target, fx);
+        self.rebuild(None);
+        fx.invalidate(nj_machine::present::Provenance::Input);
     }
 
     /// Commit row `elem`: report the choice it makes to the page, and stay open.
@@ -384,6 +486,11 @@ impl TrackChoiceScreen {
         else {
             return;
         };
+        if let Pick::Remote(b) = pick { self.remote(b, fx); return; }
+        self.choose(pick, fx);
+    }
+
+    fn choose<H: AppLike>(&self, pick: Pick, fx: &mut Effects<'_, H>) {
         let next = pick.apply(self.choice);
         if next == self.choice || self.part.is_empty() {
             return;
@@ -401,31 +508,47 @@ impl TrackChoiceScreen {
     }
 }
 
-impl<H: AppLike<Memory = PageMemory> + crate::screens::registry::MetadataLike> Machine<H> for TrackChoiceScreen {
+impl<H: MetadataLike + PlayerLike> Machine<H> for TrackChoiceScreen {
     type Ev = ScreenEvent<H>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         match ev {
             ScreenEvent::Mount | ScreenEvent::Enter(_) => {
                 self.refresh(H::metadata(cx));
+                if self.arg.playing_part.is_some() && self.downloads.is_none() {
+                    self.remote(Button::Open, fx);
+                }
                 Handled::Yes
             }
             ScreenEvent::StoreChanged(ord, _) => {
-                if *ord == crate::stores::StoreId::Metadata.ord() && self.refresh(H::metadata(cx)) {
-                    fx.invalidate(nj_machine::present::Provenance::Landing(fx.from()));
+                if *ord == crate::stores::StoreId::Metadata.ord() {
+                    let meta = H::metadata(cx);
+                    if self.arg.playing_part.as_ref().is_some_and(|part| !meta.playing().is_some_and(|p|
+                        p.sid == self.arg.sid && p.rk == self.arg.rk && &p.part == part)) {
+                        self.dismiss(fx);
+                    } else if self.refresh(meta) {
+                        fx.invalidate(nj_machine::present::Provenance::Landing(fx.from()));
+                    }
                 }
                 Handled::Yes
             }
             ScreenEvent::Tick(tick) => {
-                self.form.table.sel = cx
+                let polled = self.downloads.as_mut().is_some_and(|d| d.poll(fx));
+                if self.update_offer(cx) || polled {
+                    self.rebuild(None);
+                    fx.invalidate(nj_machine::present::Provenance::Landing(fx.from()));
+                }
+                self.form.table.sel = self.form.reseat().or_else(|| cx
                     .focus
                     .current
                     .filter(|key| key.entry == self.entry)
-                    .and_then(|key| self.form.index_of_key(RowKey(key.elem)))
+                    .map(|key| RowKey(key.elem)))
+                    .and_then(|key| self.form.index_of_key(key))
                     .map_or(self.form.table.sel, |i| i as i32);
                 self.form.table.update(tick.dt(), self.frame(cx.measure).h);
                 Handled::Yes
             }
             ScreenEvent::FocusMoved { to, .. } => {
+                self.form.note_engine_key(Some(RowKey(to.elem)));
                 if let Some(i) = self.form.index_of_key(RowKey(to.elem)) {
                     self.form.table.sel = i as i32;
                 }
@@ -444,7 +567,7 @@ impl<H: AppLike<Memory = PageMemory> + crate::screens::registry::MetadataLike> M
             }
             ScreenEvent::Input(input) => match input.kind {
                 InputKind::Key { key: Key::Back, edge: Edge::Down, .. } => {
-                    self.dismiss(fx);
+                    self.back(fx);
                     Handled::Yes
                 }
                 _ => Handled::No,
@@ -488,10 +611,12 @@ impl<H: AppLike<Memory = PageMemory>> Focusable<H> for TrackChoiceScreen {
         Some(Placed { rect, rest_rect: rect, clip: self.frame(cx.measure), index: Some(index as u32) })
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
-        if self.group_of(&want.elem, cx).is_some() {
+        if let Some(k) = self.form.reseat() {
+            FocusKey { entry: self.entry, elem: k.0 }
+        } else if self.group_of(&want.elem, cx).is_some() {
             want
         } else {
-            FocusKey { entry: self.entry, elem: self.form.opening_key().map_or(0, |k| k.0) }
+            FocusKey { entry: self.entry, elem: self.form.selected_key().or_else(|| self.form.opening_key()).map_or(0, |k| k.0) }
         }
     }
     fn seat(&self, _g: GroupId, _from: Placed, _cx: &Cx<'_, H>) -> FocusKey<u32> {
@@ -522,6 +647,7 @@ impl LogicalState for TrackChoiceScreen {
             }
             c.bool(r.checked);
         }
+        c.option(self.downloads.as_ref(), |c, d| d.write(c));
         c.u32(self.form.table.sel as u32);
         self.form.table.write_motion(c);
     }
@@ -530,7 +656,7 @@ impl LogicalState for TrackChoiceScreen {
     }
 }
 
-impl<H: AppLike<Memory = PageMemory> + crate::screens::registry::MetadataLike> Screen<H> for TrackChoiceScreen {
+impl<H: MetadataLike + PlayerLike> Screen<H> for TrackChoiceScreen {
     fn name(&self) -> &'static str {
         "track_choice"
     }
@@ -555,24 +681,13 @@ impl<H: AppLike<Memory = PageMemory> + crate::screens::registry::MetadataLike> S
             self.form.table.draw(p, r, measure);
         });
         let hit_p = f.painter.alpha(appear);
-        for index in 0..self.form.table.n_rows() as usize {
+        self.form.table.visible_row_frames(r, |index, rect| {
             let Some(elem) = self.form.key_at(index).map(|k| k.0) else {
-                continue;
+                return;
             };
-            if let Some(placed) = <Self as Focusable<H>>::place(self, &elem, f.cx, At::Drawn) {
-                f.stop(
-                    hit_p,
-                    Stop {
-                        key: FocusKey { entry: self.entry, elem },
-                        rect: placed.rect,
-                        rest_rect: placed.rest_rect,
-                        clip: placed.clip,
-                        hover: Hover::Focus,
-                        activate: Activate::Immediate,
-                    },
-                );
-            }
-        }
+            f.stop(hit_p, Stop { key: FocusKey { entry: self.entry, elem }, rect, rest_rect: rect,
+                clip: r, hover: Hover::Focus, activate: Activate::Immediate });
+        });
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::Page
@@ -669,8 +784,7 @@ mod tests {
         assert_eq!(ticked, vec![Pick::Audio(3), Pick::SubtitleOff]);
     }
 
-    /// The pill is offered for a leaf with a choice to make, never for a show container or a file
-    /// with one audio track and no subtitles.
+    /// A playable Jellyfin file can search for its first subtitle even without track choices.
     #[test]
     fn the_pill_is_offered_only_when_there_is_a_choice() {
         assert!(film().has_track_choice());
@@ -678,6 +792,9 @@ mod tests {
         one.audio.truncate(1);
         one.subs.clear();
         assert!(!one.has_track_choice());
+        one.part = "/Videos/123/stream.mkv?static=true&MediaSourceId=abc".into();
+        assert!(one.has_track_choice(), "the first subtitle can be downloaded from an empty track list");
+        assert!(form_for(&rows(&one)).contains(&Pick::Remote(Button::Open)));
         let mut show = film();
         show.part.clear();
         assert!(!show.has_track_choice());
@@ -748,6 +865,11 @@ mod tests {
                 test_store().view()
             }
         }
+        impl PlayerLike for HostFixture {
+            fn session<'a>(_: &Cx<'a, Self>) -> &'a crate::route::PlaybackSession {
+                crate::route::idle_session_for_test()
+            }
+        }
         fn fixture_cx(focus: Option<FocusKey<u32>>) -> Cx<'static, HostFixture> {
             Cx {
                 views: (),
@@ -761,9 +883,10 @@ mod tests {
 
         fn panel() -> TrackChoiceScreen {
             let sid = ServerId::from_raw(1);
+            *test_store() = Default::default();
             let mut p = TrackChoiceScreen::new(
                 EntryId(7),
-                TrackChoiceArg { host: InstanceId(3), sid, rk: "film".into(), anchor: [0.0f32, 0.0, 100.0, 40.0].map(f32::to_bits) },
+                TrackChoiceArg { host: InstanceId(3), sid, rk: "film".into(), anchor: [0.0f32, 0.0, 100.0, 40.0].map(f32::to_bits), playing_part: None },
                 test_store().view(),
             );
             let d = film();
@@ -792,6 +915,188 @@ mod tests {
                 ) => Some((rk.clone(), part.clone(), *choice)),
                 _ => None,
             })
+        }
+
+        fn command(actions: Vec<nj_machine::machine::Stamped<HostFixture>>) -> Option<crate::metadata::subtitle_download::Command> {
+            actions.into_iter().find_map(|e| match e.fx {
+                Fx::App(AppFx::RemoteSubtitle(c)) => Some(c),
+                _ => None,
+            })
+        }
+
+        #[test]
+        fn an_unset_preference_searches_english_before_browsing_the_server_language_catalogue() {
+            use crate::jf::preferences::Culture;
+            use crate::jf::subtitles::{Action, Outcome, Subject};
+            let mut p = panel();
+            let mut f = film();
+            f.part = "/Videos/123/stream.mkv?static=true&MediaSourceId=abc".into();
+            p.part = f.part.clone();
+            p.rows = rows(&f);
+            p.rebuild(None);
+            let open = command(step(&mut p, ScreenEvent::Activate(Button::Open.key()))).unwrap();
+            let Action::Open(target) = open.action else { panic!("expected open") };
+            let mut languages: Vec<_> = (0..470).map(|i| Culture {
+                code: format!("code-{i}"), name: format!("Culture {i:03}")
+            }).collect();
+            languages.push(Culture { code: "eng".into(), name: "English".into() });
+            assert!(open.reply.send(Ok(Outcome::Opened {
+                languages, subject: Subject::fixture(target), preferred: None
+            })).is_ok());
+            let tick = || ScreenEvent::Tick(Tick::default());
+            let press = |b: Button| ScreenEvent::Activate(b.key());
+            let request = command(step(&mut p, tick()));
+            assert!(matches!(request.as_ref().map(|c| &c.action), Some(Action::Search(_, lang)) if lang == "eng"),
+                "expected an automatic English search; the opening form contained {} actions", p.form.focusable_len());
+            assert!(request.unwrap().reply.send(Ok(Outcome::Results(vec![]))).is_ok());
+            step(&mut p, tick());
+            step(&mut p, press(Button::Languages));
+            assert_eq!(p.form.focusable_len(), 3, "English, All languages, Back");
+            step(&mut p, press(Button::AllLanguages));
+            assert_eq!(p.form.focusable_len(), 6, "five alphabetized ranges and Back");
+            step(&mut p, press(Button::Group(300)));
+            step(&mut p, press(Button::Group(320)));
+            assert_eq!(p.form.focusable_len(), 11);
+            step(&mut p, press(Button::Back));
+            assert_eq!(p.form.selected_id(), Some(&Pick::Remote(Button::Group(320))));
+            step(&mut p, press(Button::Back));
+            assert_eq!(p.form.selected_id(), Some(&Pick::Remote(Button::Group(300))));
+            step(&mut p, press(Button::Back));
+            assert_eq!(p.form.selected_id(), Some(&Pick::Remote(Button::AllLanguages)));
+            step(&mut p, press(Button::AllLanguages));
+            step(&mut p, press(Button::Group(300)));
+            step(&mut p, press(Button::Group(320)));
+            let rare = command(step(&mut p, press(Button::Language(322)))).unwrap();
+            assert!(matches!(rare.action, Action::Search(_, lang) if lang == "code-322"));
+        }
+
+        #[test]
+        fn provider_search_uses_the_account_language_and_only_downloads_the_chosen_result() {
+            use crate::jf::preferences::Culture;
+            use crate::jf::subtitles::{Action, Error, Outcome, Receipt, Subject};
+            let _serial = nj_base::testlock::serial();
+            let mut p = panel();
+            let mut film = film();
+            film.part = "/Videos/123/stream.mkv?static=true&MediaSourceId=abc".into();
+            p.part = film.part.clone();
+            p.rows = rows(&film);
+            p.rebuild(None);
+            let press = |b: Button| ScreenEvent::Activate(b.key());
+            let tick = || ScreenEvent::Tick(Tick::default());
+            let open = command(step(&mut p, press(Button::Open))).unwrap();
+            let Action::Open(target) = open.action else {
+                panic!("expected an item-scoped provider request")
+            };
+            assert_eq!(target.part, film.part);
+            let subject = Subject::fixture(target);
+            assert!(open
+                .reply
+                .send(Ok(Outcome::Opened {
+                    subject: subject.clone(),
+                    languages: vec![
+                        Culture {
+                            code: "eng".into(),
+                            name: "English".into()
+                        },
+                        Culture {
+                            code: "spa".into(),
+                            name: "Español".into()
+                        }
+                    ],
+                    preferred: Some("spa".into()),
+                }))
+                .is_ok());
+            let spanish = command(step(&mut p, tick())).unwrap();
+            assert!(matches!(&spanish.action, Action::Search(_, lang) if lang == "spa"));
+            assert!(spanish.reply.send(Ok(Outcome::Results(vec![]))).is_ok());
+            step(&mut p, tick());
+            step(&mut p, press(Button::Languages));
+            assert_eq!(p.form.selected_id(), Some(&Pick::Remote(Button::Language(1))));
+            let english = command(step(&mut p, press(Button::Language(0)))).unwrap();
+            assert!(matches!(&english.action, Action::Search(_, lang) if lang == "eng"));
+            let hit = serde_json::from_value(serde_json::json!({"Id": "opaque/result", "Name": "Film release", "ProviderName": "Provider"})).unwrap();
+            assert!(english.reply.send(Ok(Outcome::Results(vec![hit]))).is_ok());
+            step(&mut p, tick());
+            let download = command(step(&mut p, press(Button::Result(0)))).unwrap();
+            assert!(
+                matches!(download.action, Action::Download(_, ref lang, ref candidate) if lang == "eng" && candidate.id.as_deref() == Some("opaque/result"))
+            );
+            assert!(command(step(&mut p, press(Button::Result(0)))).is_none());
+            assert!(download.reply.send(Ok(Outcome::Indexing)).is_ok());
+            step(&mut p, tick());
+            assert!(p.form.index_of(&Pick::Remote(Button::Refresh)).is_none());
+            assert_eq!(p.form.selected_id(), Some(&Pick::Remote(Button::Back)));
+            assert!(download
+                .reply
+                .send(Ok(Outcome::Awaiting(Receipt::fixture(subject, "eng"))))
+                .is_ok());
+            step(&mut p, tick());
+            assert_eq!(p.form.selected_id(), Some(&Pick::Remote(Button::Refresh)));
+            let refresh = command(step(&mut p, press(Button::Refresh))).unwrap();
+            assert!(matches!(&refresh.action, Action::Refresh(_)));
+            assert!(refresh.reply.send(Err(Error::Unavailable)).is_ok());
+            step(&mut p, tick());
+            let retry = command(step(&mut p, press(Button::Refresh))).unwrap();
+            assert!(matches!(&retry.action, Action::Refresh(_)));
+            assert!(retry.reply.send(Ok(Outcome::Available { track_id: 42 })).is_ok());
+            step(&mut p, tick());
+            assert!(p.form.index_of(&Pick::Remote(Button::Use)).is_none());
+            film.sid = p.arg.sid;
+            film.subs.push(sub(42, "English", false, true));
+            crate::metadata::set_current_for_test(test_store().state_mut(), Some(film));
+            step(&mut p, ScreenEvent::StoreChanged(crate::stores::StoreId::Metadata.ord(), 1));
+            step(&mut p, tick());
+            assert_eq!(p.form.selected_id(), Some(&Pick::Remote(Button::Use)));
+            let selection = step(&mut p, press(Button::Use));
+            assert_eq!(chosen(&selection).unwrap().2.subtitle, Some(42));
+            assert!(p.downloads.is_none());
+            assert_eq!(p.form.selected_id(), Some(&Pick::Subtitle(42)));
+        }
+
+        #[test]
+        fn playback_offers_the_download_only_for_a_selectable_row_of_the_playing_file() {
+            use crate::jf::preferences::Culture;
+            use crate::jf::subtitles::{Action, Candidate, Outcome, Subject};
+            use crate::metadata::PlayingItem;
+            use crate::stores::metadata::MetadataCmd;
+            let mut p = panel();
+            p.arg.playing_part = Some("/Videos/123/stream.mkv?static=true&MediaSourceId=abc".into());
+            let press = |b: Button| ScreenEvent::Activate(b.key());
+            let tick = || ScreenEvent::Tick(Tick::default());
+            let open = command(step(&mut p, ScreenEvent::Mount)).unwrap();
+            let Action::Open(target) = open.action else { panic!("expected open") };
+            assert!(open.reply.send(Ok(Outcome::Opened {
+                subject: Subject::fixture(target.clone()), preferred: None,
+                languages: vec![Culture { code: "eng".into(), name: "English".into() }],
+            })).is_ok());
+            let search = command(step(&mut p, tick())).unwrap();
+            let hit = Candidate { id: Some("opaque".into()), ..Default::default() };
+            assert!(search.reply.send(Ok(Outcome::Results(vec![hit]))).is_ok());
+            step(&mut p, tick());
+            let download = command(step(&mut p, press(Button::Result(0)))).unwrap();
+            assert!(download.reply.send(Ok(Outcome::Available { track_id: 42 })).is_ok());
+            let publish = |part: &str, codec: &str| {
+                let sidecar = Stream { id: 42, codec: codec.into(), external: true,
+                    key: "/subtitle.srt".into(), ..Default::default() };
+                test_store().run(MetadataCmd::InstallPlaying(Some(PlayingItem {
+                    sid: target.sid, rk: target.rk.clone(), part: part.into(),
+                    ..PlayingItem::with_subs(vec![sidecar])
+                })));
+            };
+            publish("other file", "srt");
+            step(&mut p, tick());
+            assert!(p.form.index_of(&Pick::Remote(Button::Use)).is_none());
+            publish(&target.part, "pgs");
+            step(&mut p, tick());
+            assert!(p.form.index_of(&Pick::Remote(Button::Use)).is_none());
+            publish(&target.part, "srt");
+            step(&mut p, tick());
+            assert_eq!(p.form.selected_id(), Some(&Pick::Remote(Button::Use)));
+            let actions = step(&mut p, press(Button::Use));
+            assert!(actions.iter().any(|s| matches!(&s.fx,
+                Fx::App(AppFx::Player(PlayerReq::UseDownloadedSubtitle { target: t, stream_id: 42 })) if t == &target)));
+            assert!(!actions.iter().any(|s| matches!(s.fx, Fx::Nav(NavOp::Dismiss(_)))),
+                "the player dismisses both overlays only after accepting the scoped request");
         }
 
         /// OK on a track reports the choice to the Detail instance on the argument, for the

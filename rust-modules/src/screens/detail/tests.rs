@@ -234,6 +234,38 @@ fn step(
 }
 
 #[test]
+fn a_movie_details_playlist_button_presents_the_picker_for_that_movie() {
+    let guard = nj_base::testlock::serial();
+    let _session = crate::catalog::session::TempSession::new("detail-playlist");
+    crate::catalog::reset_servers_for_test();
+    let sid = crate::catalog::register_for_test("detail-jellyfin", "127.0.0.1", 18096, "fixture", "detail");
+    let origin = crate::catalog::client_for(sid).unwrap().origin();
+    crate::jf::seat::register_with(origin, Default::default());
+    let mut screen = bare(&guard, sid, "movie");
+    for (rk, kind, offered) in [("movie", "movie", true), ("movie", "show", false), ("other", "movie", false)] {
+        crate::metadata::set_current_for_test(test_store().state_mut(), Some(Detail {
+            sid, rk: rk.into(), kind: kind.into(), ..Default::default()
+        }));
+        let set = screen.hero_set(test_store().view());
+        assert_eq!(hero::index_of(set, hero::HeroCtl::AddToPlaylist), offered.then_some(1));
+        let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_PLAYLIST), None);
+        let panel = effects.iter().find_map(|e| match &e.fx {
+            Fx::App(AppFx::Content(ContentReq::Panel(panel))) => Some(*panel),
+            _ => None,
+        });
+        assert_eq!(panel, offered.then_some(ContentPanel::AddToPlaylist));
+        if let Some(panel) = panel {
+            let (_, arg) = panel.surface(nj_machine::machine::InstanceId(1), Some((sid, rk))).unwrap();
+            assert!(matches!(arg, crate::screens::registry::AppArg::Playlists { sid: target, item: Some(ref item) }
+                if target == sid && item == rk));
+        }
+    }
+    clear();
+    crate::jf::seat::forget(origin);
+    crate::catalog::reset_servers_for_test();
+}
+
+#[test]
 fn released_episode_cards_land_at_exact_rest() {
     let guard = install(detail(ServerId::UNSET, "show"));
     let mut screen = bare(&guard, ServerId::UNSET, "show");
@@ -1017,6 +1049,7 @@ fn hero_focus_survives_a_control_appearing_in_the_middle_of_the_row() {
         trailer: false,
         version: false,
         tracks: false,
+        playlist: false,
         alt: false,
         mark: PosterMark::None,
     };
@@ -1181,6 +1214,7 @@ fn a_pointer_lands_on_the_capsule_the_unfurl_drew() {
         trailer: false,
         version: false,
         tracks: false,
+        playlist: false,
         alt: false,
         mark: PosterMark::InProgress,
     };
@@ -1192,6 +1226,7 @@ fn a_pointer_lands_on_the_capsule_the_unfurl_drew() {
             pill: 230.0,
             version: 0.0,
             tracks: 0.0,
+            playlist: hero::CD,
             alt: 0.0,
             disc,
         };

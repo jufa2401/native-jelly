@@ -475,6 +475,7 @@ impl Transport {
                 knob: Knob::Tick,
                 mark: self.mark(paused, live_ns),
                 now: self.now_ms,
+                live_edge: false,
             },
             measure,
         );

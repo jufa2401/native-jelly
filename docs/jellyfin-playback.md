@@ -350,7 +350,8 @@ the server's resume point; next episode; a user without transcoding permission (
 * HDR10 support and the volume read are verified from the platform's own tools and replies, not
   yet from the jailed app on a set. Whether the app may call `com.webos.service.audio/getVolume` is
   unmeasured; if it may not, the fields stay omitted.
-* `ETag` on media sources is not modelled; neither is Live TV (`RequiresOpening`, `LiveStreamId`).
+* `ETag` on media sources is not modelled. Live TV opens its stream with `AutoOpenLiveStream`, plays
+  the answer's `LiveStreamId` and closes it with `POST /LiveStreams/Close` when the playback ends.
 * HLS is asked for only by an HLS contract, which is Auto mid-play and its rung candidates. A first
   play under Auto is still progressive, bounded by the bitrate test. The HLS exchange is measured
   against a live 12.0 server (`docs/jf-spikes.md` S5). The player's segment loop on Jellyfin

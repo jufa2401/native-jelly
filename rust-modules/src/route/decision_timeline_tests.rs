@@ -421,3 +421,75 @@ fn a_play_request_clears_a_stale_finished_flag() {
     assert!(!play_pending());
     reset_session(&mut ps);
 }
+
+/// **Only a Live TV channel's session is live.** The transport draws a live one full at the live
+/// edge, with a LIVE label for its clocks (`appkit::player_hud::Playbar::live_edge`); a film is not.
+#[test]
+fn a_channel_part_makes_the_session_live() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = nj_base::testlock::serial();
+    assert!(!crate::route::is_live(&ps), "nothing requested");
+    let request = |part: String| PlaybackRequest {
+        sid: ServerId::from_raw(0),
+        rk: "1".into(),
+        part,
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: "NJ Test One".into(),
+        ctx: String::new(),
+        preview: false,
+        tracks: None,
+    };
+    ps.request = Some(request(crate::jf::convert::live_part("b963cb586628f3ccfd11cad3df04d119")));
+    assert!(crate::route::is_live(&ps));
+    ps.request = Some(request("/library/parts/1/file.mkv".into()));
+    assert!(!crate::route::is_live(&ps));
+}
+
+/// **CH▲ / CH▼ tune the channel queue's neighbours, wrapping at both ends.** The queue is the
+/// playing channel and the ones either side (`jf::playback::create_play_queue`); a film's queue,
+/// a queue that has not landed and a one-channel queue tune nothing.
+#[test]
+fn the_channel_rocker_tunes_the_queue_neighbours() {
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = nj_base::testlock::serial();
+    let channel = |rk: &str| crate::catalog::QueueRow {
+        item_id: rk.parse().unwrap(),
+        sid: ServerId::from_raw(0),
+        rk: rk.into(),
+        kind: crate::jf::convert::CHANNEL_KIND.into(),
+        part: crate::jf::convert::live_part(&format!("{rk:0>32}")),
+        ..Default::default()
+    };
+    ps.request = Some(PlaybackRequest {
+        sid: ServerId::from_raw(0),
+        rk: "2".into(),
+        part: crate::jf::convert::live_part(&format!("{:0>32}", 2)),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: "Two".into(),
+        ctx: String::new(),
+        preview: false,
+        tracks: None,
+    });
+    ps.cur_sid = ServerId::from_raw(0);
+    ps.cur_rk = "2".into();
+    ps.pq_item_id = "2".into();
+    assert!(crate::route::adjacent_channel(&ps, true).is_none(), "no queue yet");
+    ps.queue = vec![channel("1"), channel("2"), channel("3")];
+    assert_eq!((rk(&ps, true), rk(&ps, false)), (Some("3".into()), Some("1".into())));
+    // The last channel's queue wraps to the first (`channel_neighbourhood`'s order).
+    ps.queue = vec![channel("2"), channel("3"), channel("1")];
+    ps.pq_item_id = "3".into();
+    ps.cur_rk = "3".into();
+    assert_eq!((rk(&ps, true), rk(&ps, false)), (Some("1".into()), Some("2".into())));
+    ps.queue = vec![channel("3")];
+    assert_eq!((rk(&ps, true), rk(&ps, false)), (None, None), "one channel tunes nothing");
+    ps.queue = vec![channel("3"), channel("1")];
+    ps.request.as_mut().unwrap().part = "/library/parts/1/file.mkv".into();
+    assert_eq!((rk(&ps, true), rk(&ps, false)), (None, None), "a film is not tuned");
+}
+
+fn rk(ps: &crate::route::PlaybackSession, up: bool) -> Option<String> {
+    crate::route::adjacent_channel(ps, up).map(|r| r.rk)
+}

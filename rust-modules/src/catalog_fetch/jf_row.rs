@@ -84,14 +84,7 @@ pub(crate) fn row(it: &BaseItemDto, sid: ServerId, sec: i64) -> PmsMovie {
     m.resume_ms = if kind == KIND_COLLECTION { 0 } else { ticks::to_ms(ud.playback_position_ticks) };
     // Poster: an episode wears its series' poster (its own image is a 16:9 still, kept in `still`
     // for landscape tiles); a season without one of its own borrows the series'.
-    let own = images::primary(it);
-    let series_poster = images::series_primary(it);
-    m.thumb = match kind {
-        3 if !series_poster.is_empty() => series_poster,
-        2 if own.is_empty() => series_poster,
-        _ => own.clone(),
-    };
-    m.still = if kind == 3 { own } else { String::new() };
+    (m.thumb, m.still) = images::poster_and_still(it);
     m.art = images::backdrop(it);
     m.summary = clean(it.overview.as_deref().unwrap_or(""));
     m.rk = ids::rating_key(&it.id);

@@ -650,18 +650,30 @@ impl TableView {
     /// walk [`row_rect`](Self::row_rect), [`hit_row`](Self::hit_row) and `ui::geom::Table::place`
     /// share (spec §7.1). `None` for a header index, a separator, or an index out of range.
     pub fn row_frame(&self, frame: Rect, i: i32) -> Option<Rect> {
-        let top0 = frame.y + TOP_PAD;
-        let scroll = self.scroll.pos;
         let mut out = None;
         self.walk(|cy, gi, _| {
             if gi != i || gi < 0 || self.rows_at(gi).sep {
                 return;
             }
-            let sy = top0 + cy - scroll;
-            let h = self.rows_at(gi).height_in(self.tall_row_h());
-            out = Some(Rect::new(frame.x + SIDE, sy, frame.w - 2.0 * SIDE, h));
+            out = Some(self.row_band(frame, cy, self.rows_at(gi)));
         });
         out
+    }
+
+    fn row_band(&self, frame: Rect, cy: f32, row: &Row) -> Rect {
+        Rect::new(frame.x + SIDE, frame.y + TOP_PAD + cy - self.scroll.pos,
+            frame.w - 2.0 * SIDE, row.height_in(self.tall_row_h()))
+    }
+
+    /// Register pointer targets for a long list in a single layout walk.
+    pub(crate) fn visible_row_frames(&self, frame: Rect, mut visit: impl FnMut(usize, Rect)) {
+        let mut rows = self.sections.iter().flat_map(|s| s.rows.iter());
+        self.walk(|cy, gi, _| {
+            if gi < 0 { return; }
+            let Some(row) = rows.next().filter(|r| !r.sep) else { return };
+            let rect = self.row_band(frame, cy, row);
+            if rect.y + rect.h > frame.y && rect.y < frame.y + frame.h { visit(gi as usize, rect); }
+        });
     }
 
     /// The next SELECTABLE row from `i` in direction `delta` (−1/+1; 0 answers `i` itself if

@@ -190,8 +190,13 @@ impl LibraryScreen {
 
     fn draw_grid_header<H: LibraryLike>(&self, f: &DrawFrame<'_, '_, H>) {
         let p = f.painter.alpha(f.page_alpha * self.page_fade.alpha());
-        let y = CONTENT_TOP + self.layout.grid_block_top() - self.scroll.pos;
-        if !self.layout.grid_head || !document_band_visible(p, y, layout::GRID_HEAD_H, 1.0) { return; }
+        if !self.layout.grid_head { return; }
+        if let Some(y) = self.layout.grid_heading_y(self.scroll.pos)
+            .filter(|&y| document_band_visible(p, y, crate::ui::consts::TITLE_DY, 1.0)) {
+            card_row::draw_heading(p, nj_platform::i18n::msg::browse_library_all(), "", MARGIN_X,
+                y, layout::GRID_RIGHT - MARGIN_X, f.measure);
+        }
+        if !document_band_visible(p, self.layout.toolbar_y(self.scroll.pos), layout::CHIP_H, 1.0) { return; }
         let env = Env::inert();
         for &elem in self.toolbar_elems() {
             let chip = self.toolbar_chip(elem, f.cx);
@@ -200,8 +205,6 @@ impl LibraryScreen {
                     .focused(f.focus.current.is_some_and(|key| key.elem == elem)).draw(&env, p);
             }
         }
-        card_row::draw_heading(p, nj_platform::i18n::msg::browse_library_all(), "", MARGIN_X,
-            y, layout::GRID_RIGHT - MARGIN_X, f.measure);
     }
 
     fn record_document_stops<H: LibraryLike>(&self, f: &mut DrawFrame<'_, '_, H>) {

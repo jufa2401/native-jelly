@@ -49,7 +49,7 @@ pub(crate) struct Identity {
 }
 
 #[derive(Clone, Copy)]
-struct Sample { id: Identity, occurrence: usize, x: f32, y: f32, ms: u32 }
+struct Sample { id: Identity, occurrence: usize, x: f32, y: f32, ms: u32, stale_stationary: bool }
 
 #[derive(Default)]
 pub(crate) struct History {
@@ -78,19 +78,28 @@ impl History {
         // other's centre. Their traversal order is the card primitive's placement scope.
         let occurrence = self.current.iter().filter(|p| p.id == id).count();
         let (x, y) = (rect.cx(), rect.cy());
+        let mut stale_stationary = false;
         let verdict = self.previous.iter().find(|p| p.id == id && p.occurrence == occurrence)
             .map_or(Verdict::Unknown, |old| {
                 let dt = ms.wrapping_sub(old.ms);
-                if dt == 0 || dt > MAX_SAMPLE_MS || !x.is_finite() || !y.is_finite()
+                if dt == 0 || !x.is_finite() || !y.is_finite()
                     || !old.x.is_finite() || !old.y.is_finite() {
                     return Verdict::Unknown;
+                }
+                if dt > MAX_SAMPLE_MS {
+                    // A long gap can't measure speed. Three consecutive painted samples at the
+                    // same centre can establish rest even on a slow renderer, where every gap is
+                    // long. A single stale sample or a card that keeps moving still waits.
+                    stale_stationary = x == old.x && y == old.y;
+                    return if stale_stationary && old.stale_stationary { Verdict::Settled }
+                        else { Verdict::Unknown };
                 }
                 let speed = (x - old.x).abs().max((y - old.y).abs()) * 1000.0 / dt as f32;
                 if !speed.is_finite() { Verdict::Unknown }
                 else if speed > limit { Verdict::Moving }
                 else { Verdict::Settled }
             });
-        self.current.push(Sample { id, occurrence, x, y, ms });
+        self.current.push(Sample { id, occurrence, x, y, ms, stale_stationary });
         verdict
     }
 }
@@ -334,6 +343,18 @@ mod tests {
         assert_eq!(sample(&mut h, 0.0, 0.0, 516), Verdict::Settled);
         sample(&mut h, 0.0, 0.0, u32::MAX - 8);
         assert_eq!(sample(&mut h, 0.0, 0.0, 7), Verdict::Settled);
+    }
+
+    #[test]
+    fn a_visible_stationary_poster_is_admitted_at_low_frame_rates() {
+        let mut h = History::default();
+        assert_eq!(sample(&mut h, 96.0, 483.0, 0), Verdict::Unknown);
+        assert_eq!(sample(&mut h, 96.0, 483.0, 500), Verdict::Unknown);
+        assert_eq!(sample(&mut h, 96.0, 483.0, 1400), Verdict::Settled);
+        assert_eq!(sample(&mut h, 96.0, 480.0, 2100), Verdict::Unknown);
+        assert_eq!(sample(&mut h, 96.0, 479.0, 2800), Verdict::Unknown);
+        assert_eq!(sample(&mut h, 96.0, 479.0, 3900), Verdict::Unknown);
+        assert_eq!(sample(&mut h, 96.0, 479.0, 4400), Verdict::Settled);
     }
 
     #[test]

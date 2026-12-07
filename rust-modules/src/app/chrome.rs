@@ -1,61 +1,22 @@
 //! Application-owned data for the shared bar. Capture before stepping a frame; paint consumes
 //! borrowed strings and never opens the session file or polls the Browse vocabulary.
 
+use crate::screens::registry::HomeTab;
 use crate::ui::containers::tabs::StripMember;
 use crate::ui::dispatch::STRIP_BASE;
 use nj_machine::machine::{FocusKey, Measure};
 use crate::ui::widgets::{self, ChromeRead, ProfileChipRead, TabLabels, TopFocus};
 use crate::stores::browse::{DirectoryView, SecKind};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Pill {
-    Home,
-    Section(SecKind),
-    Search,
-}
-
-pub(crate) fn tab_count(directory: DirectoryView<'_>) -> usize {
-    1 + directory.tab_count() + 1
-}
-
-pub(crate) fn pill_at(directory: DirectoryView<'_>, i: usize) -> Pill {
-    pill_in(i, tab_count(directory) - 1, |tab| directory.tab_kind(tab))
-}
-
-fn pill_in(
-    i: usize,
-    search: usize,
-    kind_at: impl Fn(usize) -> Option<SecKind>,
-) -> Pill {
-    if i == search {
-        Pill::Search
-    } else if let Some(section) = i.checked_sub(1) {
-        kind_at(section).map(Pill::Section).unwrap_or(Pill::Home)
-    } else {
-        Pill::Home
-    }
-}
-
-pub(crate) fn pill_of(directory: DirectoryView<'_>, pill: Pill) -> Option<usize> {
-    let search = tab_count(directory) - 1;
-    pill_index(pill, search, |kind| directory.tab_of_kind(kind))
-}
-
-fn pill_index(
-    pill: Pill,
-    search: usize,
-    tab_of: impl Fn(SecKind) -> Option<usize>,
-) -> Option<usize> {
-    match pill {
-        Pill::Home => Some(0),
-        Pill::Section(kind) => tab_of(kind).map(|i| i + 1),
-        Pill::Search => Some(search),
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct ChromeSnapshot {
     tabs_generation: Option<u32>,
+    binding: Option<(u32, u32)>,
+    playlist_server: Option<crate::catalog::ServerId>,
+    tabs_have_playlists: bool,
+    /// The current server's Home has an On Now shelf, so it has Live TV ([`Self::note_live_tv`]).
+    live_tv: bool,
+    tabs_have_live: bool,
     profile_generation: Option<u32>,
     session_watch: crate::catalog::session::VisibleSessionWatch,
     labels: Vec<String>,
@@ -74,25 +35,17 @@ impl ChromeSnapshot {
 
     pub(crate) fn refresh_with_profile(&mut self, measure: &dyn Measure, directory: DirectoryView<'_>,
         captured: Option<(&crate::catalog::session::CurrentProfile, &crate::catalog::session::Session)>) {
-        let generation = directory.tabs_gen();
-        if self.tabs_generation != Some(generation) {
-            self.labels.clear();
-            self.keys.clear();
-            self.labels.push(nj_platform::i18n::msg::browse_chrome_home().into());
-            self.keys.push(STRIP_BASE);
-            for i in 0..directory.tab_count() {
-                let Some(kind) = directory.tab_kind(i) else { continue };
-                self.labels.push(match kind { SecKind::Movie => nj_platform::i18n::msg::browse_kind_movies(), SecKind::Show => nj_platform::i18n::msg::browse_kind_tv_shows() }.into());
-                self.keys.push(STRIP_BASE + match kind {
-                    SecKind::Movie => 1,
-                    SecKind::Show => 2,
-                });
-            }
-            self.labels.push(String::new());
-            self.keys.push(STRIP_BASE + 3);
-            self.widths = widgets::tab_widths(&self.labels, measure);
-            self.tabs_generation = Some(generation);
+        // A replay publishes its own captured Plex session. Only an authenticated, current
+        // Jellyfin server can supply this destination. Recheck on a new slot, token or profile.
+        let client = if captured.is_none() { crate::catalog::client_opt() } else { None };
+        let binding = client.map(|c| (c.instance_gen(), c.token_gen()));
+        if self.binding != binding {
+            self.playlist_server = client.filter(|c| c.jf().is_some() && crate::jf::store::current()
+                .is_some_and(|u| u.server == c.origin().server_url() && !u.token.is_empty() && u.token == c.current_token()))
+                .map(|c| c.id());
+            self.binding = binding;
         }
+        self.refresh_tabs(measure, directory, self.playlist_server.is_some());
         let generation = captured.map_or_else(crate::catalog::session::current_gen, |(profile, _)| profile.generation);
         let session_changed = captured.is_none() && self.session_watch.changed();
         if self.profile_generation != Some(generation) || session_changed {
@@ -112,17 +65,67 @@ impl ChromeSnapshot {
         }
     }
 
+    fn refresh_tabs(&mut self, measure: &dyn Measure, directory: DirectoryView<'_>, playlists: bool) {
+        let generation = directory.tabs_gen();
+        // Live TV is a Jellyfin destination like Playlists: it needs the same signed-in server.
+        let live = self.live_tv && playlists;
+        if self.tabs_generation != Some(generation) || self.tabs_have_playlists != playlists
+            || self.tabs_have_live != live {
+            self.labels.clear();
+            self.keys.clear();
+            self.labels.push(nj_platform::i18n::msg::browse_chrome_home().into());
+            self.keys.push(HomeTab::Home.strip_elem());
+            for i in 0..directory.tab_count() {
+                let Some(kind) = directory.tab_kind(i) else { continue };
+                self.labels.push(match kind {
+                    SecKind::Movie => nj_platform::i18n::msg::browse_kind_movies(),
+                    SecKind::Show => nj_platform::i18n::msg::browse_kind_tv_shows(),
+                    SecKind::Other => nj_platform::i18n::msg::browse_kind_others(),
+                }.into());
+                self.keys.push(HomeTab::library(kind).strip_elem());
+            }
+            if live {
+                self.labels.push(nj_platform::i18n::msg::widgets_player_live_tv().into());
+                self.keys.push(HomeTab::LiveTv.strip_elem());
+            }
+            if playlists {
+                self.labels.push(nj_platform::i18n::msg::jellyfin_playlist_title().into());
+                self.keys.push(HomeTab::Playlists.strip_elem());
+            }
+            self.labels.push(String::new());
+            self.keys.push(HomeTab::Search.strip_elem());
+            self.widths = widgets::tab_widths(&self.labels, measure);
+            self.tabs_generation = Some(generation);
+            self.tabs_have_playlists = playlists;
+            self.tabs_have_live = live;
+        }
+    }
+
+    pub(crate) fn playlist_server(&self) -> Option<crate::catalog::ServerId> { self.playlist_server }
+
+    /// Whether the current server has Live TV, as Home's On Now shelf shows it. Read at the next
+    /// refresh, which then offers or withdraws the Live TV pill.
+    pub(crate) fn note_live_tv(&mut self, on: bool) { self.live_tv = on; }
+
+    /// The server the Live TV tab reads, while it offers one.
+    pub(crate) fn live_server(&self) -> Option<crate::catalog::ServerId> {
+        self.playlist_server.filter(|_| self.live_tv)
+    }
+
+    pub(crate) fn position(&self, tab: HomeTab) -> Option<usize> {
+        self.keys.iter().position(|key| *key == tab.strip_elem())
+    }
+
+    pub(crate) fn destination(&self, index: usize) -> HomeTab {
+        self.keys.get(index).copied().and_then(HomeTab::from_strip_elem).unwrap_or(HomeTab::Home)
+    }
+
     pub(crate) fn labels(&self) -> TabLabels<'_> {
         TabLabels { generation: self.tabs_generation.unwrap_or(0), labels: &self.labels }
     }
 
     pub(crate) fn library_selection(&self, kind: SecKind) -> u32 {
-        let elem = STRIP_BASE + match kind { SecKind::Movie => 1, SecKind::Show => 2 };
-        self.keys.iter().position(|key| *key == elem).unwrap_or(0) as u32
-    }
-
-    pub(crate) fn search_selection(&self) -> u32 {
-        self.keys.iter().position(|key| *key == STRIP_BASE + 3).unwrap_or(0) as u32
+        self.position(HomeTab::library(kind)).unwrap_or(0) as u32
     }
 
     pub(crate) fn profile(&self) -> ProfileChipRead<'_> {
@@ -231,24 +234,83 @@ mod tests {
     }
 
     #[test]
-    fn every_projected_pill_round_trips_by_stable_section_identity() {
-        use crate::stores::browse::SecKind::{Movie, Show};
-        let kinds = [Movie, Show];
-        let at = |i| kinds.get(i).copied();
-        let search = kinds.len() + 1;
-        assert_eq!(pill_in(0, search, at), Pill::Home);
-        assert_eq!(pill_in(1, search, at), Pill::Section(Movie));
-        assert_eq!(pill_in(2, search, at), Pill::Section(Show));
-        assert_eq!(pill_in(search, search, at), Pill::Search);
-        assert_eq!(pill_in(search + 1, search, at), Pill::Home);
-        let pos = |kind| kinds.iter().position(|&candidate| candidate == kind);
-        for i in 0..=search {
-            assert_eq!(pill_index(pill_in(i, search, at), search, pos), Some(i));
+    fn jellyfin_playlists_has_a_stable_focus_key_between_the_sections_and_search() {
+        let directory = directory(&[SecKind::Show]);
+        let mut snapshot = ChromeSnapshot::default();
+        let measure = crate::ui::fixture::FixtureMeasure;
+        snapshot.refresh_tabs(&measure, directory.view(), true);
+        let order = [HomeTab::Home, HomeTab::Shows, HomeTab::Playlists, HomeTab::Search];
+        assert_eq!(snapshot.keys, order.map(HomeTab::strip_elem));
+        assert_eq!(snapshot.labels[2], nj_platform::i18n::msg::jellyfin_playlist_title());
+        for (i, tab) in order.into_iter().enumerate() {
+            assert_eq!(snapshot.position(tab), Some(i));
+            assert_eq!(HomeTab::from_strip_elem(tab.strip_elem()), Some(tab));
         }
-        assert_eq!(pill_index(Pill::Section(Show), search, |_| None), None,
-            "a type the captured strip no longer contains borrows no other position");
-        assert_eq!(pill_in(1, 3, |_| None), Pill::Home,
-            "an unfilled section slot falls back to the one fixed destination");
+        snapshot.refresh_tabs(&measure, directory.view(), false);
+        assert_eq!(snapshot.position(HomeTab::Playlists), None);
+        assert_eq!(snapshot.position(HomeTab::Search), Some(2));
+    }
+
+    #[test]
+    fn a_server_with_live_tv_gets_a_live_tv_pill_before_playlists() {
+        let directory = directory(&[SecKind::Movie]);
+        let mut snapshot = ChromeSnapshot::default();
+        let measure = crate::ui::fixture::FixtureMeasure;
+        snapshot.note_live_tv(true);
+        snapshot.refresh_tabs(&measure, directory.view(), true);
+        let order = [HomeTab::Home, HomeTab::Movies, HomeTab::LiveTv, HomeTab::Playlists, HomeTab::Search];
+        assert_eq!(snapshot.keys, order.map(HomeTab::strip_elem));
+        assert_eq!(snapshot.labels[2], nj_platform::i18n::msg::widgets_player_live_tv());
+        assert_eq!(HomeTab::from_strip_elem(HomeTab::LiveTv.strip_elem()), Some(HomeTab::LiveTv));
+        // Not without a signed-in Jellyfin server, and not once the On Now shelf is gone.
+        snapshot.refresh_tabs(&measure, directory.view(), false);
+        assert_eq!(snapshot.position(HomeTab::LiveTv), None);
+        snapshot.note_live_tv(false);
+        snapshot.refresh_tabs(&measure, directory.view(), true);
+        assert_eq!(snapshot.position(HomeTab::LiveTv), None);
+    }
+
+    #[test]
+    fn libraries_that_are_neither_films_nor_shows_get_an_others_pill_after_tv_shows() {
+        let directory = directory(&[SecKind::Other, SecKind::Movie, SecKind::Show]);
+        let mut snapshot = ChromeSnapshot::default();
+        let measure = crate::ui::fixture::FixtureMeasure;
+        snapshot.refresh_tabs(&measure, directory.view(), true);
+        let order = [HomeTab::Home, HomeTab::Movies, HomeTab::Shows, HomeTab::Others, HomeTab::Playlists, HomeTab::Search];
+        assert_eq!(snapshot.keys, order.map(HomeTab::strip_elem));
+        assert_eq!(snapshot.labels[3], nj_platform::i18n::msg::browse_kind_others());
+        assert_eq!(snapshot.library_selection(SecKind::Other), 3);
+        for tab in order {
+            assert_eq!(HomeTab::from_strip_elem(tab.strip_elem()), Some(tab));
+            assert_ne!(tab.strip_elem(), STRIP_BASE + 4, "4 is the account chip's");
+        }
+        // Without such a library there is no pill, and Movies holds only films.
+        let films_and_shows = super::tests::directory(&[SecKind::Movie, SecKind::Show]);
+        snapshot.refresh_tabs(&measure, films_and_shows.view(), false);
+        assert_eq!(snapshot.position(HomeTab::Others), None);
+    }
+
+    #[test]
+    fn the_playlists_tab_tracks_the_signed_in_server_across_a_server_change() {
+        let _serial = nj_base::testlock::serial();
+        let _session = crate::catalog::session::TempSession::new("playlist-tab");
+        crate::catalog::reset_servers_for_test();
+        let jf = crate::catalog::register_for_test("playlist-jellyfin", "127.0.0.1", 8096, "synthetic-token", "fixture");
+        let plex = crate::catalog::register_for_test("playlist-plex", "127.0.0.1", 32400, "fixture-token", "fixture");
+        let origin = crate::catalog::client_for(jf).unwrap().origin();
+        crate::jf::seat::register_with(origin, Default::default());
+        let _signin = crate::jf::preferences::LiveSignInForTest::new(&origin.server_url(), "viewer");
+        let mut snapshot = ChromeSnapshot::default();
+        let directory = directory(&[]);
+        let measure = crate::ui::fixture::FixtureMeasure;
+        for (sid, available) in [(jf, true), (plex, false), (jf, true)] {
+            assert!(crate::catalog::set_current(sid));
+            snapshot.refresh(&measure, directory.view());
+            assert_eq!(snapshot.playlist_server(), available.then_some(jf));
+            assert_eq!(snapshot.position(HomeTab::Playlists).is_some(), available);
+        }
+        crate::jf::seat::forget(origin);
+        crate::catalog::reset_servers_for_test();
     }
 
     #[test]

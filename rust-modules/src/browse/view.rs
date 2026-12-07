@@ -340,8 +340,8 @@ struct DirectoryData {
 /// section changes, not at every prepare/draw split.
 #[derive(Clone)]
 pub(crate) struct DirectorySnapshot {
-    preferred: [Option<usize>; 2],
-    kind_fetch: [SecFetch; 2],
+    preferred: [Option<usize>; 3],
+    kind_fetch: [SecFetch; 3],
     stamp: Option<(u32, u32, usize, usize)>,
     data: Arc<DirectoryData>,
     source: Option<usize>,
@@ -354,8 +354,8 @@ pub(crate) struct DirectorySnapshot {
 impl Default for DirectorySnapshot {
     fn default() -> Self {
         Self {
-            preferred: [None; 2],
-            kind_fetch: [SecFetch::Loading; 2],
+            preferred: [None; 3],
+            kind_fetch: [SecFetch::Loading; 3],
             stamp: None,
             data: Arc::default(),
             source: None,
@@ -393,7 +393,7 @@ impl DirectorySnapshot {
         self.discovery = state.discovery_state();
         self.sections_gen = state.sections_gen();
         self.tabs_gen = state.tabs_gen();
-        for (i, kind) in [super::SecKind::Movie, super::SecKind::Show].into_iter().enumerate() {
+        for (i, kind) in super::SecKind::ALL.into_iter().enumerate() {
             self.preferred[i] = state.tab_of_kind(kind).and_then(|tab| state.tab_section(tab));
             self.kind_fetch[i] = state.kind_state(kind);
         }
@@ -407,8 +407,8 @@ impl DirectorySnapshot {
         fetch: SecFetch,
     ) -> Self {
         Self {
-            preferred: [None; 2],
-            kind_fetch: [fetch; 2],
+            preferred: [None; 3],
+            kind_fetch: [fetch; 3],
             stamp: Some((epoch, 0, 0, 1)),
             data: Arc::new(DirectoryData {
                 sources: vec![(sid, source)],
@@ -446,7 +446,7 @@ impl DirectorySnapshot {
         sources: Vec<(ServerId, super::SrcGroup)>,
         sections: Vec<SectionView>,
     ) -> Self {
-        let preferred = [super::SecKind::Movie, super::SecKind::Show]
+        let preferred = super::SecKind::ALL
             .map(|kind| sections.iter().position(|s| s.kind == kind && s.row.pinned));
         let favorites = sections.iter().filter_map(|section| {
             section.sid.map(|sid| (sid, section.key, section.row.pinned))
@@ -454,7 +454,7 @@ impl DirectorySnapshot {
         let source_count = sources.len();
         Self {
             preferred,
-            kind_fetch: [SecFetch::Ready; 2],
+            kind_fetch: [SecFetch::Ready; 3],
             stamp: Some((epoch, 0, current, source_count)),
             data: Arc::new(DirectoryData {
                 sources,
@@ -507,7 +507,7 @@ impl<'a> DirectoryView<'a> {
     }
     #[allow(dead_code)]
     pub(crate) fn tab_kind(self, tab: usize) -> Option<super::SecKind> {
-        [super::SecKind::Movie, super::SecKind::Show].into_iter()
+        super::SecKind::ALL.into_iter()
             .filter(|kind| self.preferred(*kind).is_some()).nth(tab)
     }
     #[allow(dead_code)] // Consumed by the UI lane's explicit Chrome refresh signature.
@@ -517,12 +517,12 @@ impl<'a> DirectoryView<'a> {
     }
     #[allow(dead_code)]
     pub(crate) fn tab_count(self) -> usize {
-        [super::SecKind::Movie, super::SecKind::Show].into_iter()
+        super::SecKind::ALL.into_iter()
             .filter(|kind| self.preferred(*kind).is_some()).count()
     }
     #[allow(dead_code)]
     pub(crate) fn tab_of_kind(self, kind: super::SecKind) -> Option<usize> {
-        [super::SecKind::Movie, super::SecKind::Show].into_iter()
+        super::SecKind::ALL.into_iter()
             .filter(|candidate| self.preferred(*candidate).is_some())
             .position(|candidate| candidate == kind)
     }
@@ -532,16 +532,10 @@ impl<'a> DirectoryView<'a> {
             .map(|section| section.row.title.as_str())
     }
     pub(crate) fn preferred(self, kind: super::SecKind) -> Option<usize> {
-        self.0.preferred[match kind {
-            super::SecKind::Movie => 0,
-            super::SecKind::Show => 1,
-        }]
+        self.0.preferred[kind.index()]
     }
     pub(crate) fn kind_fetch(self, kind: super::SecKind) -> SecFetch {
-        self.0.kind_fetch[match kind {
-            super::SecKind::Movie => 0,
-            super::SecKind::Show => 1,
-        }]
+        self.0.kind_fetch[kind.index()]
     }
     pub(crate) fn epoch(self) -> Option<u32> {
         self.0.stamp.map(|s| s.0)
