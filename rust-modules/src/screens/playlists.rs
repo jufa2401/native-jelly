@@ -177,6 +177,13 @@ impl PlaylistsScreen {
         }
     }
 
+    /// The two-column route frame for the table pages. As a page the screen sits under the tab
+    /// bar, so its frame starts where the poster pages' header does; the destination picker is a
+    /// surface without the bar and keeps the full-screen route frame.
+    fn layout(&self) -> RouteLayout {
+        if self.item.is_some() { RouteLayout::screen() } else { RouteLayout::below_tab_bar() }
+    }
+
     fn view(&self) -> TableScreen<'_> {
         let title = match self.page {
             Page::Create => msg::jellyfin_playlist_new(),
@@ -186,7 +193,7 @@ impl PlaylistsScreen {
             _ if self.item.is_some() => msg::jellyfin_playlist_add(),
             _ => msg::jellyfin_playlist_title(),
         };
-        TableScreen::new(Header::new(RouteLayout::screen(), None, title, self.status()),
+        TableScreen::new(Header::new(self.layout(), None, title, self.status()),
             &self.form.table, GroupId(0), self.entry).keyed(&self.form).uncommitted(self.editing)
     }
 
@@ -484,7 +491,7 @@ impl<H: AppLike> Machine<H> for PlaylistsScreen {
                 let focus = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
                 self.poll(focus.is_some_and(|e| e >= crate::ui::dispatch::STRIP_BASE), fx);
                 if self.browsing() { self.tick_grid(focus, t.dt(), fx); }
-                else { self.form.table.update(t.dt(), RouteLayout::screen().sectioned_table().h); }
+                else { self.form.table.update(t.dt(), self.layout().sectioned_table().h); }
             }
             ScreenEvent::Activate(key) => self.activate(*key, fx),
             ScreenEvent::PressHold(_) if self.page == Page::Entries => {
@@ -869,6 +876,19 @@ mod tests {
     }
 
     #[test]
+    fn table_pages_start_below_the_tab_bar_where_the_poster_pages_do() {
+        let mut s = screen();
+        let page = s.layout();
+        assert_eq!(page.narrative_top(false), browse::HEADER, "title on the poster header's anchor");
+        assert_eq!(page.sectioned_table().y + crate::ui::table::FIRST_HEADER_CAP_OFFSET, browse::HEADER,
+            "first section label on the same anchor");
+        assert!(page.narrative_top(false) >= crate::ui::widgets::TOP_BAR_BOTTOM + crate::ui::theme::space::LG);
+        s.item = Some("movie".into());
+        assert_eq!(s.layout().narrative_top(false), RouteLayout::screen().narrative_top(false),
+            "the picker has no tab bar and keeps the route frame");
+    }
+
+    #[test]
     fn playlist_rows_fit_in_every_shipped_language() {
         let _lock = nj_base::testlock::serial();
         let mut s = screen();
@@ -877,7 +897,7 @@ mod tests {
             let _lang = nj_platform::i18n::language_on_this_thread_for_test(language);
             for page in [Page::Lists, Page::Entries, Page::Edit, Page::Actions, Page::ConfirmRemove, Page::QuickRemove, Page::Create, Page::Rename, Page::Added] {
                 install(&mut s, page);
-                let issues = s.form.table.app_fit_failures(RouteLayout::screen().sectioned_table().w, language.tag());
+                let issues = s.form.table.app_fit_failures(s.layout().sectioned_table().w, language.tag());
                 crate::ui::table::assert_no_fit_failures(&issues);
             }
         }
