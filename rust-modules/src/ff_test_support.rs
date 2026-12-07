@@ -21,21 +21,21 @@ pub(super) fn to_annexb(buf: &[u8], is_hevc: bool, param: &[u8]) -> (bool, Vec<u
 pub(super) fn to_annexb_class(buf: &[u8], is_hevc: bool, param: &[u8]) -> (Keyframe, Vec<u8>) {
     let mut out = Vec::new();
     let key =
-        unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), 4, is_hevc, &mut DvP7Conversion::default(), false, param, &mut out) };
+        unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), NalFraming::Length(4), is_hevc, &mut DvP7Conversion::default(), false, param, &mut out) };
     (key, out)
 }
 
 /// [`to_annexb`] for an H.264 packet the container flags as a keyframe (`AV_PKT_FLAG_KEY`).
 pub(super) fn to_annexb_flagged(buf: &[u8], param: &[u8]) -> (bool, Vec<u8>) {
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), 4, false, &mut DvP7Conversion::default(), true, param, &mut out) };
+    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), NalFraming::Length(4), false, &mut DvP7Conversion::default(), true, param, &mut out) };
     (key.is_key(), out)
 }
 
 /// [`to_annexb`] for an HEVC stream with the Dolby Vision Profile 7 -> 8.1 conversion armed.
 pub(super) fn to_annexb_p7(buf: &[u8], param: &[u8]) -> (bool, Vec<u8>) {
     let mut out = Vec::new();
-    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), 4, true, &mut DvP7Conversion::new(true), false, param, &mut out) };
+    let key = unsafe { packet_to_annexb(buf.as_ptr(), buf.len(), NalFraming::Length(4), true, &mut DvP7Conversion::new(true), false, param, &mut out) };
     (key.is_key(), out)
 }
 
