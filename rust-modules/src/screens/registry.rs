@@ -299,21 +299,29 @@ pub(crate) enum HomeTab {
     Shows,
     Search,
     Playlists,
+    /// Libraries that are neither films nor shows ([`crate::browse::SecKind::Other`]).
+    Others,
 }
 
 impl HomeTab {
     pub(crate) fn library(kind: crate::browse::SecKind) -> Self {
-        match kind { crate::browse::SecKind::Movie => Self::Movies, crate::browse::SecKind::Show => Self::Shows }
+        match kind {
+            crate::browse::SecKind::Movie => Self::Movies,
+            crate::browse::SecKind::Show => Self::Shows,
+            crate::browse::SecKind::Other => Self::Others,
+        }
     }
 
     pub(crate) const fn strip_elem(self) -> u32 {
         crate::ui::dispatch::STRIP_BASE + match self {
             Self::Home => 0, Self::Movies => 1, Self::Shows => 2, Self::Search => 3, Self::Playlists => 5,
+            // 4 is the account chip's.
+            Self::Others => 6,
         }
     }
 
     pub(crate) fn from_strip_elem(elem: u32) -> Option<Self> {
-        [Self::Home, Self::Movies, Self::Shows, Self::Search, Self::Playlists]
+        [Self::Home, Self::Movies, Self::Shows, Self::Search, Self::Playlists, Self::Others]
             .into_iter().find(|tab| tab.strip_elem() == elem)
     }
 }

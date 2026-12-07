@@ -71,7 +71,11 @@ impl ChromeSnapshot {
             self.keys.push(HomeTab::Home.strip_elem());
             for i in 0..directory.tab_count() {
                 let Some(kind) = directory.tab_kind(i) else { continue };
-                self.labels.push(match kind { SecKind::Movie => nj_platform::i18n::msg::browse_kind_movies(), SecKind::Show => nj_platform::i18n::msg::browse_kind_tv_shows() }.into());
+                self.labels.push(match kind {
+                    SecKind::Movie => nj_platform::i18n::msg::browse_kind_movies(),
+                    SecKind::Show => nj_platform::i18n::msg::browse_kind_tv_shows(),
+                    SecKind::Other => nj_platform::i18n::msg::browse_kind_others(),
+                }.into());
                 self.keys.push(HomeTab::library(kind).strip_elem());
             }
             if playlists {
@@ -225,6 +229,26 @@ mod tests {
         snapshot.refresh_tabs(&measure, directory.view(), false);
         assert_eq!(snapshot.position(HomeTab::Playlists), None);
         assert_eq!(snapshot.position(HomeTab::Search), Some(2));
+    }
+
+    #[test]
+    fn libraries_that_are_neither_films_nor_shows_get_an_others_pill_after_tv_shows() {
+        let directory = directory(&[SecKind::Other, SecKind::Movie, SecKind::Show]);
+        let mut snapshot = ChromeSnapshot::default();
+        let measure = crate::ui::fixture::FixtureMeasure;
+        snapshot.refresh_tabs(&measure, directory.view(), true);
+        let order = [HomeTab::Home, HomeTab::Movies, HomeTab::Shows, HomeTab::Others, HomeTab::Playlists, HomeTab::Search];
+        assert_eq!(snapshot.keys, order.map(HomeTab::strip_elem));
+        assert_eq!(snapshot.labels[3], nj_platform::i18n::msg::browse_kind_others());
+        assert_eq!(snapshot.library_selection(SecKind::Other), 3);
+        for tab in order {
+            assert_eq!(HomeTab::from_strip_elem(tab.strip_elem()), Some(tab));
+            assert_ne!(tab.strip_elem(), STRIP_BASE + 4, "4 is the account chip's");
+        }
+        // Without such a library there is no pill, and Movies holds only films.
+        let films_and_shows = super::tests::directory(&[SecKind::Movie, SecKind::Show]);
+        snapshot.refresh_tabs(&measure, films_and_shows.view(), false);
+        assert_eq!(snapshot.position(HomeTab::Others), None);
     }
 
     #[test]

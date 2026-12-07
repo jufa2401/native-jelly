@@ -650,6 +650,7 @@ impl Bridge {
         match tab {
             HomeTab::Movies => self.directory.view().preferred(crate::browse::SecKind::Movie).is_some(),
             HomeTab::Shows => self.directory.view().preferred(crate::browse::SecKind::Show).is_some(),
+            HomeTab::Others => self.directory.view().preferred(crate::browse::SecKind::Other).is_some(),
             HomeTab::Playlists => self.chrome.playlist_server().is_some(),
             _ => true,
         }
@@ -2726,7 +2727,7 @@ fn pill_of_arg(arg: &AppArg, rig: &Bridge) -> Option<usize> {
 /// seed or a queued command that the destination's mount consumes, so it is set at the PRESS and
 /// spent when the page comes up — which is where the fade floor used to run it, at alpha 0.
 ///
-/// Movies and Shows share a Library entry. Switching sections changes the store and restores
+/// Movies, Shows and Others share a Library entry. Switching sections changes the store and restores
 /// the viewport within that entry, preserving each section's scroll memory.
 pub(crate) fn nav_tab(
     d: &mut Dispatcher<AppHost>, rig: &mut Bridge, tab: HomeTab,
@@ -2745,6 +2746,7 @@ pub(crate) fn nav_tab(
         }
         HomeTab::Movies => { rig.enter_library(crate::browse::SecKind::Movie); AppArg::Library }
         HomeTab::Shows => { rig.enter_library(crate::browse::SecKind::Show); AppArg::Library }
+        HomeTab::Others => { rig.enter_library(crate::browse::SecKind::Other); AppArg::Library }
         HomeTab::Search => AppArg::Search,
         HomeTab::Playlists => {
             let Some(sid) = rig.chrome.playlist_server() else { return };

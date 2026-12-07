@@ -482,10 +482,12 @@ player, transport and tracks auditors, and is counted once in the themes above.
   Plex Discover/catalog results and optional `sectionId` scoping remain outside that surface.
 
 - **Library sections past the 4th were unreachable from Home** — **closed 2026-09-01.**
-  The global row is `Home`, one pill per type, then `Search`; Movies and TV Shows name
-  types rather than individual Plex sections. (Its VOCABULARY is permanent, its LENGTH is not: since
-  2026-09-05 a type with no favourite library draws no pill, so the row holds two to four stops and
-  a pill's index is not its identity — store a `Pill`.) The Library Source panel selects additional owned or
+  The global row is `Home`, one pill per type, then `Search`; Movies, TV Shows and Others name
+  types rather than individual Plex sections. *Others* (2026-12-07) holds a Jellyfin library that is
+  neither films nor shows — mixed, Home Videos, Music Videos — which until then rode the Movies pill.
+  (Its VOCABULARY is permanent, its LENGTH is not: since 2026-09-05 a type with no favourite library
+  draws no pill, and Playlists appears only on a signed-in Jellyfin server, so the row holds two to
+  six stops and a pill's index is not its identity — address it by `HomeTab`.) The Library Source panel selects additional owned or
   shared sections of that type, so discovery no longer changes the row and no section is hidden by
   a tab cap.
 

@@ -31,6 +31,10 @@
     "value": "TV Shows",
     "description": "browse kind tv_shows"
   },
+  "browse.kind.others": {
+    "value": "Others",
+    "description": "Top-bar tab for libraries that are neither movies nor TV shows (home videos, music videos, mixed)"
+  },
   "browse.kind.shows": {
     "value": "Shows",
     "description": "browse kind shows"
@@ -555,6 +559,13 @@
     },
     "description": "browse library no_shows"
   },
+  "browse.library.no_videos": {
+    "value": "No videos in {library}",
+    "args": {
+      "library": "str"
+    },
+    "description": "browse library no_videos: an Others library (home videos, music videos, mixed) with nothing in it"
+  },
   "browse.search.people": {
     "value": {
       "one": "{count} person",
@@ -753,6 +764,10 @@
   "browse.kind.tv_shows_sentence": {
     "value": "TV shows",
     "description": "browse kind tv_shows_sentence"
+  },
+  "browse.kind.others_sentence": {
+    "value": "Videos",
+    "description": "browse kind others_sentence: a library of home videos, music videos or mixed content, before its count is known"
   },
   "browse.home.continue_watching": {
     "value": "Continue Watching",

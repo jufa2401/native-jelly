@@ -7,6 +7,7 @@
   "browse.chrome.home": "Inicio",
   "browse.kind.movies": "Películas",
   "browse.kind.tv_shows": "Series",
+  "browse.kind.others": "Otros",
   "browse.kind.shows": "Series",
   "browse.kind.movie": "Película",
   "browse.kind.show": "Serie",
@@ -140,6 +141,7 @@
   "browse.library.shared_unreachable": "Compartido por {owner} · tu servidor funciona correctamente.",
   "browse.library.no_movies": "No hay películas en {library}",
   "browse.library.no_shows": "No hay series en {library}",
+  "browse.library.no_videos": "No hay vídeos en {library}",
   "browse.search.people": {
     "one": "{count} persona",
     "many": "{count} personas",
@@ -194,6 +196,7 @@
   "browse.kind.collections": "Colecciones",
   "browse.kind.films": "Películas",
   "browse.kind.tv_shows_sentence": "Series",
+  "browse.kind.others_sentence": "Vídeos",
   "browse.home.continue_watching": "Continuar viendo",
   "browse.diagnostics.title": "Diagnósticos",
   "browse.diagnostics.unknown_device": "desconocido: nyx no respondió",

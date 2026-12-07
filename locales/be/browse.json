@@ -7,6 +7,7 @@
   "browse.chrome.home": "Галоўная",
   "browse.kind.movies": "Фільмы",
   "browse.kind.tv_shows": "Серыялы",
+  "browse.kind.others": "Іншае",
   "browse.kind.shows": "Серыялы",
   "browse.kind.movie": "Фільм",
   "browse.kind.show": "Серыял",
@@ -145,6 +146,7 @@
   "browse.library.shared_unreachable": "Агульны доступ ад {owner} · ваш сервер працуе спраўна.",
   "browse.library.no_movies": "У бібліятэцы {library} няма фільмаў",
   "browse.library.no_shows": "У бібліятэцы {library} няма серыялаў",
+  "browse.library.no_videos": "У бібліятэцы {library} няма відэа",
   "browse.search.people": {
     "one": "{count} асоба",
     "few": "{count} асобы",
@@ -204,6 +206,7 @@
   "browse.kind.collections": "Калекцыі",
   "browse.kind.films": "Фільмы",
   "browse.kind.tv_shows_sentence": "Серыялы",
+  "browse.kind.others_sentence": "Відэа",
   "browse.home.continue_watching": "Працягнуць прагляд",
   "browse.diagnostics.title": "Дыягностыка",
   "browse.diagnostics.unknown_device": "невядома — nyx не адказаў",
