@@ -656,7 +656,44 @@ pub(crate) fn player_requests(
             PlayerReq::Exit => {
                 exit_player(ps, pa, refresh_hubs_at, pages);
             }
+            PlayerReq::Tune { up } => {
+                if let Some(row) = crate::route::adjacent_channel(ps, up) {
+                    tune_channel(ps, pa, pages, bridge, row);
+                }
+            }
         }
+    }
+}
+
+/// Tune a Live TV channel from the playing one's queue ([`crate::route::adjacent_channel`]): the
+/// playing channel stops (its stop report closes its live stream) and the neighbour starts in its
+/// place on the same player page, as a channel row pressed on Home would.
+fn tune_channel(
+    ps: &mut crate::route::PlaybackSession,
+    pa: &mut crate::player::adapter::PlayerAdapter,
+    pages: &mut crate::ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    row: crate::catalog::QueueRow,
+) {
+    log(&format!("tune: rk={}", row.rk));
+    let channel = channel_row(row);
+    close_player_overlays(pages);
+    crate::player::stop_bufferfeed(ps, pa);
+    play_item_now_with(ps, pa, &channel, true, Origin::Unchanged, HUD_LINGER_MS, None, pages, bridge, &mut LivePlaybackResources);
+}
+
+/// A channel's queue row as the catalog row a Home card would have handed the player: the same
+/// part, title, logo and programme caption, so its transport reads the same.
+fn channel_row(row: crate::catalog::QueueRow) -> crate::catalog_fetch::PmsMovie {
+    crate::catalog_fetch::PmsMovie {
+        sid: row.sid,
+        rk: row.rk,
+        title: row.title,
+        summary: row.summary,
+        thumb: row.thumb,
+        part: row.part,
+        kind: crate::catalog_fetch::KIND_CHANNEL,
+        ..Default::default()
     }
 }
 

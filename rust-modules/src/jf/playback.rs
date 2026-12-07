@@ -1233,6 +1233,8 @@ impl Jf<'_> {
 
     /// A bounded episode neighbourhood in the server's series order. Every episode start
     /// refreshes it, so Previous survives Next/Up Next without retaining a stale Plex queue.
+    /// A Live TV channel's queue is the channels either side of it in the server's channel order
+    /// ([`channel_neighbourhood`]), which CH▲ / CH▼ tune, whatever `continuous` says.
     /// Movies, extras and unavailable neighbourhoods remain a one-item queue.
     pub fn create_play_queue(&self, rk: &str, continuous: bool) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
@@ -1240,7 +1242,16 @@ impl Jf<'_> {
         let it: BaseItemDto = self.get(&super::api::Q::new(format!("/Items/{guid}")).s("userId", &uid)
             .s("Fields", "MediaSources").build())?;
         let mut rows = vec![convert::item(&it, 0)];
-        if continuous && it.kind == "Episode" {
+        if it.kind == "TvChannel" {
+            rows = vec![convert::channel(&it)];
+            let r: Option<QueryResult<BaseItemDto>> = self.get(&super::api::Q::new("/LiveTv/Channels")
+                .s("userId", &uid).b("AddCurrentProgram", true).b("EnableUserData", false)
+                .s("ImageTypeLimit", "1").s("EnableImageTypes", "Primary").build());
+            let channels = r.map(|r| r.items).unwrap_or_default();
+            if let Some(at) = channels.iter().position(|c| ids::normalize(&c.id) == guid) {
+                rows = channel_neighbourhood(&channels, at).into_iter().map(convert::channel).collect();
+            }
+        } else if continuous && it.kind == "Episode" {
             if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {
                 let r: Option<QueryResult<BaseItemDto>> = self.get(&super::api::Q::new(format!("/Shows/{series}/Episodes"))
                     .s("userId", &uid).s("AdjacentTo", &guid).b("IsMissing", false).s("Fields", "MediaSources").i("Limit", 3).build());
@@ -1270,6 +1281,19 @@ impl Jf<'_> {
     }
 }
 
+/// The channel at `at` with the one before and the one after it, in order, wrapping at both ends so
+/// CH▲ on the last channel tunes the first. Each channel appears once: two channels are a queue of
+/// two, and one is a queue of itself.
+fn channel_neighbourhood<T>(channels: &[T], at: usize) -> Vec<&T> {
+    let n = channels.len();
+    match n {
+        0 => Vec::new(),
+        1 => vec![&channels[at]],
+        2 => vec![&channels[at], &channels[1 - at]],
+        _ => vec![&channels[(at + n - 1) % n], &channels[at], &channels[(at + 1) % n]],
+    }
+}
+
 /// `UserConfiguration`'s playback half.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LanguagePrefs {
@@ -1285,6 +1309,31 @@ pub struct LanguagePrefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A channel's queue is it and its neighbours in channel order, wrapping, each channel once.
+    #[test]
+    fn a_channel_queue_wraps_around_the_channel_list() {
+        let list = [1, 2, 3, 4];
+        let at = |i| channel_neighbourhood(&list, i).into_iter().copied().collect::<Vec<_>>();
+        assert_eq!(at(1), [1, 2, 3]);
+        assert_eq!(at(0), [4, 1, 2], "the first channel's previous is the last");
+        assert_eq!(at(3), [3, 4, 1], "the last channel's next is the first");
+        assert_eq!(channel_neighbourhood(&[7, 8], 1).into_iter().copied().collect::<Vec<_>>(), [8, 7]);
+        assert_eq!(channel_neighbourhood(&[7], 0).into_iter().copied().collect::<Vec<_>>(), [7]);
+    }
+
+    /// A channel's queue row plays its live part and carries the programme on air.
+    #[test]
+    fn a_channel_queue_row_plays_its_live_part() {
+        let it: crate::jf::models::BaseItemDto = serde_json::from_str(r#"{"Id":"b963cb586628f3ccfd11cad3df04d119","Name":"NJ Test One","Type":"TvChannel",
+            "CurrentProgram":{"Id":"fedcba9876543210fedcba9876543210","Name":"Signal Check","Type":"Program"},
+            "MediaSources":[{"Id":"80aff5a2f3744077f4b412e575a5478e","Protocol":"Http","Container":"ts"}]}"#).unwrap();
+        let row = crate::catalog::QueueRow::of_for_test(convert::channel(&it));
+        assert_eq!(row.kind, convert::CHANNEL_KIND);
+        assert_eq!(row.part, convert::live_part(&it.id), "not the tuner's media source");
+        assert_eq!(row.summary, "Signal Check");
+        assert_eq!(row.title, "NJ Test One");
+    }
 
     /// Issue #52: a server mounted at `/jellyfin` gets every media URL under the mount, once —
     /// whether the path is one this app built or a `TranscodingUrl` that already carried it —

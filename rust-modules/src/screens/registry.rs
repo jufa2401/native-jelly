@@ -259,6 +259,9 @@ pub(crate) enum PlayerReq {
     /// activate_player_row(...)`) is unchanged and performs whatever the row decides once the
     /// spring-back has played.
     ArmControlRow,
+    /// CH▲ (`up`) or CH▼ on a Live TV channel: tune the neighbouring channel
+    /// (`route::adjacent_channel`). Nothing happens while the channel list has not landed.
+    Tune { up: bool },
     /// **Leave the player** — the one ritual the STOP key, a BACK with nothing else open, and the
     /// failure read-out's own BACK escape all perform (`exit_player`; restructure phase 12,
     /// replacing `app/run.rs`'s direct calls to it from the player's own key arms).

@@ -9290,6 +9290,20 @@ pub(crate) fn episode_neighbours(ps: &PlaybackSession) -> (bool, bool) {
     (episode(at.checked_sub(1).and_then(|i| ps.queue.get(i))), episode(ps.queue.get(at + 1)))
 }
 
+/// The channel CH▲ (`up`) or CH▼ tunes from a playing Live TV channel: its neighbour in the
+/// channel queue (`jf::playback::create_play_queue`, which wraps at both ends), or `None` while the
+/// queue has not landed or holds no other channel. Cloned at the press, like [`adjacent_episode`].
+pub(crate) fn adjacent_channel(ps: &PlaybackSession, up: bool) -> Option<crate::catalog::QueueRow> {
+    if !is_live(ps) { return None; }
+    let at = crate::catalog::queue_index_of(&ps.queue, ps.pq_item_id.parse().unwrap_or(0),
+        cur_sid(ps), &cur_rk(ps))?;
+    let n = ps.queue.len();
+    let to = if up { (at + 1) % n } else { (at + n - 1) % n };
+    let row = &ps.queue[to];
+    (to != at && row.kind == crate::jf::convert::CHANNEL_KIND && row.sid == cur_sid(ps) && !row.rk.is_empty())
+        .then(|| row.clone())
+}
+
 /// Clone at the activation boundary, before teardown retires the outgoing queue.
 pub(crate) fn adjacent_episode(ps: &PlaybackSession, forward: bool) -> Option<UpNext> {
     let available = episode_neighbours(ps);

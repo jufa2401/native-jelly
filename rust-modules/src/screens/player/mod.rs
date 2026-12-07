@@ -597,6 +597,17 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
             ScreenEvent::Input(input) => {
                 let ps = H::session(cx);
                 match &input.kind {
+                    // The channel rocker tunes a Live TV channel's neighbours. It is the remote's own
+                    // channel key, so it acts whatever the transport shows, a failed channel
+                    // included: that is the moment a viewer most wants the next one.
+                    InputKind::Key { sym, wcode, edge, .. }
+                        if crate::route::is_live(ps) && consts::page_dir(*sym, *wcode).is_some() =>
+                    {
+                        if *edge == Edge::Down {
+                            Self::ask(fx, PlayerReq::Tune { up: consts::page_dir(*sym, *wcode) == Some(-1) });
+                        }
+                        Handled::Yes
+                    }
                     InputKind::Key { key, sym, wcode, edge, .. } => {
                         self.handle_key(ps, consts::classify_input(*key, *sym, *wcode), *edge, input.at.ms, fx, H::metadata(cx))
                     }
