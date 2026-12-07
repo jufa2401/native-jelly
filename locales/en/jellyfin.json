@@ -402,5 +402,29 @@
   "jellyfin.playlist.already_present": {
     "value": "This title is already in this playlist.",
     "description": "Shown when the selected video is already a member of the chosen playlist."
+  },
+  "jellyfin.livetv.loading": {
+    "value": "Loading channels…",
+    "description": "Live TV tab: shown while the channel guide loads"
+  },
+  "jellyfin.livetv.none": {
+    "value": "This server has no Live TV channels.",
+    "description": "Live TV tab: the server answered with no channels"
+  },
+  "jellyfin.livetv.failed": {
+    "value": "Jellyfin could not load the channel guide.",
+    "description": "Live TV tab: the channel guide request failed"
+  },
+  "jellyfin.livetv.nothing_on": {
+    "value": "No programme information",
+    "description": "Live TV tab: the selected channel has no programme on now in the guide"
+  },
+  "jellyfin.livetv.next": {
+    "value": "Next, in {minutes} min: {name}",
+    "args": {
+      "minutes": "i64",
+      "name": "str"
+    },
+    "description": "Live TV tab: the programme after the current one; minutes until it starts and its name"
   }
 }

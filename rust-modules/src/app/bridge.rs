@@ -652,6 +652,7 @@ impl Bridge {
             HomeTab::Shows => self.directory.view().preferred(crate::browse::SecKind::Show).is_some(),
             HomeTab::Others => self.directory.view().preferred(crate::browse::SecKind::Other).is_some(),
             HomeTab::Playlists => self.chrome.playlist_server().is_some(),
+            HomeTab::LiveTv => self.chrome.live_server().is_some(),
             _ => true,
         }
     }
@@ -817,9 +818,11 @@ impl Bridge {
             let tab = match route {
                 AppArg::Search => HomeTab::Search,
                 AppArg::Playlists { .. } => HomeTab::Playlists,
+                AppArg::LiveTv { .. } => HomeTab::LiveTv,
                 _ => HomeTab::Home,
             };
             d.nav.tabs.strip_fallback = Some(tab.strip_elem());
+            self.chrome.note_live_tv(self.hubs.view().has_identifier(crate::jf::LIVE_SHELF));
             if let Some(io) = &self.home_io {
                 refresh_chrome(&mut self.chrome, &self.measure, self.directory.view(),
                     Some((&io.profile, &io.preferences)));
@@ -1562,6 +1565,12 @@ impl Bridge {
                 nj_base::task::spawn_small("playlist", move || {
                     let result = session.and_then(|s| s.execute(request));
                     let _ = reply.send(result);
+                    nj_machine::idle::invalidate();
+                });
+            }
+            AppFx::LiveGuide { sid, reply } => {
+                nj_base::task::spawn_small("live-guide", move || {
+                    let _ = reply.send(crate::jf::livetv::guide(sid));
                     nj_machine::idle::invalidate();
                 });
             }
@@ -2712,6 +2721,7 @@ fn pill_of_arg(arg: &AppArg, rig: &Bridge) -> Option<usize> {
         AppArg::Home => HomeTab::Home,
         AppArg::Search => HomeTab::Search,
         AppArg::Playlists { item: None, .. } => HomeTab::Playlists,
+        AppArg::LiveTv { .. } => HomeTab::LiveTv,
         AppArg::Library => {
             let directory = rig.directory.view();
             HomeTab::library(directory.sections().get(directory.current()?)?.kind)
@@ -2751,6 +2761,10 @@ pub(crate) fn nav_tab(
         HomeTab::Playlists => {
             let Some(sid) = rig.chrome.playlist_server() else { return };
             AppArg::Playlists { sid, item: None }
+        }
+        HomeTab::LiveTv => {
+            let Some(sid) = rig.chrome.live_server() else { return };
+            AppArg::LiveTv { sid }
         }
     };
     nav_peer(d, arg, ret);

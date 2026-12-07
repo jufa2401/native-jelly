@@ -48,6 +48,11 @@ pub(crate) enum AppFx {
         request: crate::jf::playlists::Request,
         reply: std::sync::mpsc::Sender<Result<crate::jf::playlists::Reply, crate::jf::playlists::Error>>,
     },
+    /// Read the Live TV guide of `sid` ([`crate::jf::livetv::guide`]) off the loop.
+    LiveGuide {
+        sid: crate::catalog::ServerId,
+        reply: std::sync::mpsc::Sender<Result<Vec<crate::jf::livetv::Channel>, crate::jf::livetv::Error>>,
+    },
     /// A store command, executed as a `Deliver` to the store machine in the same drain.
     Store(StoreId, StoreCmd),
     /// Poll only the store work this visible route owns, after its read-only step returns.
@@ -304,6 +309,8 @@ pub(crate) enum HomeTab {
     Playlists,
     /// Libraries that are neither films nor shows ([`crate::browse::SecKind::Other`]).
     Others,
+    /// The signed-in Jellyfin server's Live TV channels ([`crate::screens::livetv`]).
+    LiveTv,
 }
 
 impl HomeTab {
@@ -320,11 +327,12 @@ impl HomeTab {
             Self::Home => 0, Self::Movies => 1, Self::Shows => 2, Self::Search => 3, Self::Playlists => 5,
             // 4 is the account chip's.
             Self::Others => 6,
+            Self::LiveTv => 7,
         }
     }
 
     pub(crate) fn from_strip_elem(elem: u32) -> Option<Self> {
-        [Self::Home, Self::Movies, Self::Shows, Self::Search, Self::Playlists, Self::Others]
+        [Self::Home, Self::Movies, Self::Shows, Self::Search, Self::Playlists, Self::Others, Self::LiveTv]
             .into_iter().find(|tab| tab.strip_elem() == elem)
     }
 }
@@ -1586,6 +1594,8 @@ pub(crate) enum AppArg {
     /// neither a host to name nor a destination to "close back to".
     AccountMenu,
     Playlists { sid: crate::catalog::ServerId, item: Option<String> },
+    /// The Live TV tab of a signed-in Jellyfin server (`screens::livetv`).
+    LiveTv { sid: crate::catalog::ServerId },
     /// The item context menu (`screens::item_menu`), presented on the shared `ModalStack` over
     /// whichever card surface the hold happened on. **Everything the popover is about travels on
     /// the argument** — the row, its server, the anchor it hangs beside, and the two bits an
@@ -1659,7 +1669,7 @@ pub(crate) enum AppArg {
 pub(crate) const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,Search,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(quality:bool)},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
-     Playlists{sid:u32,item:Option<str>},TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
+     Playlists{sid:u32,item:Option<str>},LiveTv{sid:u32},TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool},\
      Versions{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
@@ -1688,6 +1698,7 @@ impl LogicalState for AppArg {
                 c.u32(35).u32(u32::from(sid.raw())).bool(item.is_some());
                 if let Some(rk) = item { c.str(rk); }
             }
+            Self::LiveTv { sid } => { c.u32(37).u32(u32::from(sid.raw())); }
             Self::AccountMenu => { c.u32(8); }
             Self::ItemMenu(arg) => { c.u32(9); arg.write(c); }
             // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
@@ -1717,7 +1728,8 @@ impl crate::ui::screen::ScreenArg for AppArg {
     /// them fade the bar with the page.
     fn chrome(&self) -> Chrome {
         match self {
-            AppArg::Home | AppArg::Library | AppArg::Search | AppArg::Playlists { item: None, .. } => Chrome::TabBar,
+            AppArg::Home | AppArg::Library | AppArg::Search | AppArg::Playlists { item: None, .. }
+            | AppArg::LiveTv { .. } => Chrome::TabBar,
             AppArg::Login
             | AppArg::Profiles
             | AppArg::Onboard
@@ -1760,6 +1772,7 @@ impl crate::ui::screen::ScreenArg for AppArg {
             // are allocated forward here so a retired identity is never handed to the screen
             // that replaced it, and so two lanes' surfaces cannot collide on one.
             AppArg::Playlists { .. } => 36,
+            AppArg::LiveTv { .. } => 37,
             AppArg::AccountMenu => 19,
             // One id for all three entry points (a card, an episode still, a season tab): they are
             // three row sets of ONE screen, and `same_instance` must never let the container think
@@ -1887,6 +1900,7 @@ where
         match arg {
             AppArg::LibraryMenu(arg) => Box::new(crate::screens::library::menu::LibraryMenu::new(entry, arg.clone())),
             AppArg::Playlists { sid, item } => Box::new(crate::screens::playlists::PlaylistsScreen::new(entry, id, *sid, item.clone())),
+            AppArg::LiveTv { sid } => Box::new(crate::screens::livetv::LiveTvScreen::new(entry, *sid)),
             AppArg::AccountMenu => Box::new(crate::screens::account_menu::AccountMenuScreen::new(entry)),
             AppArg::ItemMenu(arg) => Box::new(crate::screens::item_menu::ItemMenuScreen::new(entry, arg.clone())),
             AppArg::PlayerOverlay(arg) => Box::new(
@@ -2114,6 +2128,7 @@ pub(crate) fn every_surface_arg() -> Vec<AppArg> {
             // The PAGE variants. Named rather than swept into a `_`, so the exhaustiveness
             // above is real and a new SURFACE variant cannot land in a catch-all.
             AppArg::Playlists { item: None, .. }
+            | AppArg::LiveTv { .. }
             | AppArg::Login
             | AppArg::Profiles
             | AppArg::Onboard
@@ -2184,6 +2199,7 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
     crate::screens::track_choice::SHAPE[1],
     crate::screens::jf_users::SHAPE,
     crate::screens::playlists::SHAPE,
+    crate::screens::livetv::SHAPE,
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -2306,7 +2322,9 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0x682dd283a9d69632.
 // The subtitle picker records the playing file, language selection and download progress.
 // Previous pin: 0xd0e602baf8cbbcc8.
-const SCREEN_SHAPES_PIN: u64 = 0x2be7d8d418ed2778;
+// The Live TV tab: `screens::livetv::SHAPE` joins the inventory and `AppArg` gains `LiveTv`.
+// Previous pin: 0x2be7d8d418ed2778.
+const SCREEN_SHAPES_PIN: u64 = 0x8b4a7f39e3e54d31;
 
 #[cfg(test)]
 mod arg_tests {
@@ -2373,7 +2391,8 @@ mod arg_tests {
     /// stated as a rule.
     #[test]
     fn the_profile_chip_is_offered_on_exactly_the_bar_wearing_pages() {
-        for r in [AppArg::Home, AppArg::Library, AppArg::Search, AppArg::Playlists { sid: crate::catalog::ServerId::UNSET, item: None }] {
+        for r in [AppArg::Home, AppArg::Library, AppArg::Search, AppArg::Playlists { sid: crate::catalog::ServerId::UNSET, item: None },
+            AppArg::LiveTv { sid: crate::catalog::ServerId::UNSET }] {
             assert!((r.chrome() == Chrome::TabBar), "a bar-wearing page carries the chip");
         }
         for r in [

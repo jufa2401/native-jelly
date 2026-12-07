@@ -223,7 +223,7 @@ Nothing. A release build compiles out the whole `/tmp` trigger surface, the remo
 
 ## Scope
 
-Movies and TV shows from a Jellyfin server you sign in to. No music, no photos, no live TV, no DVR.
+Movies, TV shows and Live TV channels from a Jellyfin server you sign in to. No music, no photos, no DVR.
 
 Sign-in asks for the Jellyfin server address on the television, then a password or Quick Connect code.
 

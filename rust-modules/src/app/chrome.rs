@@ -14,6 +14,9 @@ pub(crate) struct ChromeSnapshot {
     binding: Option<(u32, u32)>,
     playlist_server: Option<crate::catalog::ServerId>,
     tabs_have_playlists: bool,
+    /// The current server's Home has an On Now shelf, so it has Live TV ([`Self::note_live_tv`]).
+    live_tv: bool,
+    tabs_have_live: bool,
     profile_generation: Option<u32>,
     session_watch: crate::catalog::session::VisibleSessionWatch,
     labels: Vec<String>,
@@ -64,7 +67,10 @@ impl ChromeSnapshot {
 
     fn refresh_tabs(&mut self, measure: &dyn Measure, directory: DirectoryView<'_>, playlists: bool) {
         let generation = directory.tabs_gen();
-        if self.tabs_generation != Some(generation) || self.tabs_have_playlists != playlists {
+        // Live TV is a Jellyfin destination like Playlists: it needs the same signed-in server.
+        let live = self.live_tv && playlists;
+        if self.tabs_generation != Some(generation) || self.tabs_have_playlists != playlists
+            || self.tabs_have_live != live {
             self.labels.clear();
             self.keys.clear();
             self.labels.push(nj_platform::i18n::msg::browse_chrome_home().into());
@@ -78,6 +84,10 @@ impl ChromeSnapshot {
                 }.into());
                 self.keys.push(HomeTab::library(kind).strip_elem());
             }
+            if live {
+                self.labels.push(nj_platform::i18n::msg::widgets_player_live_tv().into());
+                self.keys.push(HomeTab::LiveTv.strip_elem());
+            }
             if playlists {
                 self.labels.push(nj_platform::i18n::msg::jellyfin_playlist_title().into());
                 self.keys.push(HomeTab::Playlists.strip_elem());
@@ -87,10 +97,20 @@ impl ChromeSnapshot {
             self.widths = widgets::tab_widths(&self.labels, measure);
             self.tabs_generation = Some(generation);
             self.tabs_have_playlists = playlists;
+            self.tabs_have_live = live;
         }
     }
 
     pub(crate) fn playlist_server(&self) -> Option<crate::catalog::ServerId> { self.playlist_server }
+
+    /// Whether the current server has Live TV, as Home's On Now shelf shows it. Read at the next
+    /// refresh, which then offers or withdraws the Live TV pill.
+    pub(crate) fn note_live_tv(&mut self, on: bool) { self.live_tv = on; }
+
+    /// The server the Live TV tab reads, while it offers one.
+    pub(crate) fn live_server(&self) -> Option<crate::catalog::ServerId> {
+        self.playlist_server.filter(|_| self.live_tv)
+    }
 
     pub(crate) fn position(&self, tab: HomeTab) -> Option<usize> {
         self.keys.iter().position(|key| *key == tab.strip_elem())
@@ -229,6 +249,25 @@ mod tests {
         snapshot.refresh_tabs(&measure, directory.view(), false);
         assert_eq!(snapshot.position(HomeTab::Playlists), None);
         assert_eq!(snapshot.position(HomeTab::Search), Some(2));
+    }
+
+    #[test]
+    fn a_server_with_live_tv_gets_a_live_tv_pill_before_playlists() {
+        let directory = directory(&[SecKind::Movie]);
+        let mut snapshot = ChromeSnapshot::default();
+        let measure = crate::ui::fixture::FixtureMeasure;
+        snapshot.note_live_tv(true);
+        snapshot.refresh_tabs(&measure, directory.view(), true);
+        let order = [HomeTab::Home, HomeTab::Movies, HomeTab::LiveTv, HomeTab::Playlists, HomeTab::Search];
+        assert_eq!(snapshot.keys, order.map(HomeTab::strip_elem));
+        assert_eq!(snapshot.labels[2], nj_platform::i18n::msg::widgets_player_live_tv());
+        assert_eq!(HomeTab::from_strip_elem(HomeTab::LiveTv.strip_elem()), Some(HomeTab::LiveTv));
+        // Not without a signed-in Jellyfin server, and not once the On Now shelf is gone.
+        snapshot.refresh_tabs(&measure, directory.view(), false);
+        assert_eq!(snapshot.position(HomeTab::LiveTv), None);
+        snapshot.note_live_tv(false);
+        snapshot.refresh_tabs(&measure, directory.view(), true);
+        assert_eq!(snapshot.position(HomeTab::LiveTv), None);
     }
 
     #[test]

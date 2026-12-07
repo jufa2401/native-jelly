@@ -23,6 +23,7 @@ pub mod blurhash;
 pub mod convert;
 pub mod ids;
 pub mod images;
+pub(crate) mod livetv;
 pub mod models;
 pub(crate) mod playback;
 pub mod plaintext;
@@ -36,7 +37,7 @@ pub mod ticks;
 pub(crate) mod trickplay;
 pub(crate) mod url;
 
-pub use api::{Jf, JfPage, JfSearch, JfShelf, SEARCH_GROUPS};
+pub use api::{Jf, JfPage, JfSearch, JfShelf, LIVE_SHELF, SEARCH_GROUPS};
 
 #[cfg(test)]
 pub(crate) mod live_tests;

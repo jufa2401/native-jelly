@@ -505,6 +505,8 @@ pub(crate) struct HeroRef<'a> {
 
 impl<'a> HubsView<'a> {
     pub(crate) fn hub_count(self) -> usize { self.data.hubs.len() }
+    /// Whether a shelf with this provider identifier is published (any server).
+    pub(crate) fn has_identifier(self, id: &str) -> bool { self.data.hubs.iter().any(|h| h.len > 0 && h.hub_id == id) }
     pub(crate) fn hero_count(self) -> usize { self.data.heroes.len() }
     pub(crate) fn hub(self, index: usize) -> Option<HubRef<'a>> {
         let row = self.data.hubs.get(index)?;

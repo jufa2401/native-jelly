@@ -93,5 +93,10 @@
   "jellyfin.playlist.saved": "Vídeo añadido a la lista.",
   "jellyfin.playlist.denied": "Tu cuenta de Jellyfin no tiene permiso para hacer esto.",
   "jellyfin.playlist.failed": "Jellyfin no pudo completar esta solicitud.",
-  "jellyfin.playlist.already_present": "Este título ya está en esta lista."
+  "jellyfin.playlist.already_present": "Este título ya está en esta lista.",
+  "jellyfin.livetv.loading": "Cargando canales…",
+  "jellyfin.livetv.none": "Este servidor no tiene canales de TV en directo.",
+  "jellyfin.livetv.failed": "Jellyfin no pudo cargar la guía de canales.",
+  "jellyfin.livetv.nothing_on": "Sin información de programa",
+  "jellyfin.livetv.next": "A continuación, en {minutes} min: {name}"
 }

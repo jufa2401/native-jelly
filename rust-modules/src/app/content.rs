@@ -532,7 +532,8 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
         if app.pages.nav.input_owner() != Some(InputOwner::Entry(entry)) { continue; }
         match request {
             ContentReq::MainTab(tab) => {
-                if matches!(app.route(), AppArg::Playlists { item: None, .. }) && app.bridge.search_tab_available(tab) {
+                if matches!(app.route(), AppArg::Playlists { item: None, .. } | AppArg::LiveTv { .. })
+                    && app.bridge.search_tab_available(tab) {
                     bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, Some(HomeTab::Home), Some(ret));
                 }
             }
@@ -557,6 +558,8 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                 app.pages.request_with_return(source, NavOp::Dismiss(entry), ret),
             ContentReq::Back if matches!(app.route(), AppArg::Playlists { item: None, .. }) =>
                 bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::Playlists), Some(ret)),
+            ContentReq::Back if matches!(app.route(), AppArg::LiveTv { .. }) =>
+                bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(HomeTab::LiveTv), Some(ret)),
             ContentReq::Back if app.pages.nav.pending_surface().is_some() =>
                 app.pages.request_with_return(source, NavOp::Dismiss(app.pages.nav.pending_surface().unwrap()), ret),
             // The chrome question (`Nav::Back { bar }`) is not asked here any more: the container

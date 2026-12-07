@@ -93,5 +93,10 @@
   "jellyfin.playlist.saved": "Відэа дададзена ў спіс.",
   "jellyfin.playlist.denied": "Ваш уліковы запіс Jellyfin не мае правоў на гэта дзеянне.",
   "jellyfin.playlist.failed": "Jellyfin не ўдалося выканаць гэты запыт.",
-  "jellyfin.playlist.already_present": "Гэта відэа ўжо ёсць у плэйлісце."
+  "jellyfin.playlist.already_present": "Гэта відэа ўжо ёсць у плэйлісце.",
+  "jellyfin.livetv.loading": "Загрузка каналаў…",
+  "jellyfin.livetv.none": "На гэтым серверы няма каналаў тэлебачання.",
+  "jellyfin.livetv.failed": "Jellyfin не ўдалося загрузіць тэлепраграму.",
+  "jellyfin.livetv.nothing_on": "Няма звестак пра перадачу",
+  "jellyfin.livetv.next": "Далей, праз {minutes} хв: {name}"
 }
