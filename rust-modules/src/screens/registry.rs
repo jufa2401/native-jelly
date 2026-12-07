@@ -51,7 +51,7 @@ pub(crate) enum AppFx {
     /// Read the Live TV guide of `sid` ([`crate::jf::livetv::guide`]) off the loop.
     LiveGuide {
         sid: crate::catalog::ServerId,
-        reply: std::sync::mpsc::Sender<Result<Vec<crate::jf::livetv::Channel>, crate::jf::livetv::Error>>,
+        reply: std::sync::mpsc::Sender<Result<crate::jf::livetv::Guide, crate::jf::livetv::Error>>,
     },
     /// A store command, executed as a `Deliver` to the store machine in the same drain.
     Store(StoreId, StoreCmd),
@@ -2324,7 +2324,10 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // Previous pin: 0xd0e602baf8cbbcc8.
 // The Live TV tab: `screens::livetv::SHAPE` joins the inventory and `AppArg` gains `LiveTv`.
 // Previous pin: 0x2be7d8d418ed2778.
-const SCREEN_SHAPES_PIN: u64 = 0x8b4a7f39e3e54d31;
+// The Live TV tab becomes a timeline guide: each channel records its programmes, the guide's read
+// moment and the TV's UTC offset, and the window's pan.
+// Previous pin: 0x8b4a7f39e3e54d31.
+const SCREEN_SHAPES_PIN: u64 = 0xb9871b1eb6c8da41;
 
 #[cfg(test)]
 mod arg_tests {

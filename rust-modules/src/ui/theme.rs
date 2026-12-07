@@ -595,6 +595,13 @@ pub const PANEL_FROST_BOT: [f32; 4] = with_a(NEUTRAL_750, 0.72);
 pub const SURFACE_QR_PLATE: [f32; 4] = COOL_0;
 /// Poster/thumb skeleton flat placeholder.
 pub const CARD_PLACEHOLDER: [f32; 4] = COOL_850;
+/// A Live TV guide cell: a programme yet to start (`screens::livetv`) — a quiet overlay weight, so
+/// the schedule reads as one sheet with seams rather than as rows of controls.
+pub const GUIDE_CELL: [f32; 4] = with_a(WHITE, 0.07);
+/// A Live TV guide cell whose programme is on air now: one weight up from [`GUIDE_CELL`].
+pub const GUIDE_CELL_AIRING: [f32; 4] = with_a(WHITE, 0.14);
+/// The Live TV guide's "now" rule across the schedule.
+pub const GUIDE_NOW_LINE: [f32; 4] = ACCENT;
 /// Loading-skeleton gradient — top. The same `COOL_850` stop as [`CARD_PLACEHOLDER`]: a card whose
 /// artwork is on the way and one with none to load are the same object at rest. Both lean BLUE,
 /// away from the neutral panel greys, so a missing poster never reads as a panel.

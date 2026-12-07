@@ -2077,6 +2077,14 @@ fn page_probe(d: &Dispatcher<AppHost>, rig: &Bridge) -> String {
         } else { out.push_str("- rk=-"); }
         return out;
     }
+    if matches!(page.arg, AppArg::LiveTv { .. }) {
+        let Some(live) = page.inst.as_ref().and_then(|i| i.screen.as_any())
+            .and_then(|s| s.downcast_ref::<crate::screens::livetv::LiveTvScreen>()) else { return String::new() };
+        let focus = d.input.engine.current(InputOwner::Entry(page.id));
+        let pill = match rig.chrome.focus(focus) { crate::ui::widgets::TopFocus::Pill(i) => i as i64, _ => -1 };
+        let key = focus.map_or_else(|| "-".to_owned(), |k| format!("{}:{}", k.entry.0, k.elem));
+        return format!(" pill={pill}{} key={key} entry={}", live.focus_word(focus), page.id.0);
+    }
     if matches!(page.arg, AppArg::Search) {
         let Some(search) = page.inst.as_ref().and_then(|i| i.screen.as_any())
             .and_then(|s| s.downcast_ref::<crate::screens::search::SearchScreen>()) else { return String::new() };

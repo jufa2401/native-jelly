@@ -6,7 +6,8 @@ HUD, Quality picker, queue overlay, Settings tree). Branch `home-ui-polish`, wor
 
 **Scope: movies and TV shows only.** Music, photos, Live TV/DVR and podcasts are out of scope and
 are not counted as gaps (Jellyfin Live TV channels are watchable — the Live TV tab, Home's On Now
-shelf, CH▲/CH▼ — but recordings and a full timeline guide are not counted here). Plex Discover / "Movies & Shows on Plex" is movie/show content but is an
+shelf, CH▲/CH▼, and the tab's timeline guide of the next twelve hours — but recordings are not
+counted here). Plex Discover / "Movies & Shows on Plex" is movie/show content but is an
 *adjacent catalog* (plex.tv, not the user's server) and is tagged as such throughout.
 
 **Method.** Two fan-out audits (14 + 12 agents): one auditor per product domain read our source and

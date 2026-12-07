@@ -1,7 +1,7 @@
-//! The Live TV guide: every channel in the server's order, each with the programme on it now and
-//! the one after. Programme times are kept RELATIVE to the moment the answer was read
-//! ([`Programme::start_ms`]), so a reader needs no wall clock and no time zone — only how long ago
-//! it received the guide.
+//! The Live TV guide: every channel in the server's order, each with its programmes from the one on
+//! now to [`HORIZON_S`] ahead. Programme times are kept RELATIVE to the moment the answer was read
+//! ([`Programme::start_ms`]), so a reader ages them by how long ago it received the guide; the
+//! guide also carries that moment ([`Guide::read_unix_s`]) for a reader that labels a time axis.
 use super::api::Q;
 use super::models::BaseItemDto;
 use super::signed_in::{RequestError, SignedIn};
@@ -10,8 +10,12 @@ use crate::catalog::ServerId;
 use crate::http::Method;
 use serde::Deserialize;
 
-/// How far ahead the guide reads for each channel's next programme.
-const LOOKAHEAD_S: i64 = 6 * 3600;
+/// How far ahead the guide reads: the programmes starting within it.
+pub(crate) const HORIZON_S: i64 = 12 * 3600;
+/// At most this many programmes a channel within [`HORIZON_S`] (one every quarter hour), so a
+/// server with hundreds of channels answers a bounded page; sorted by start, a cut shortens the far
+/// end of the guide for every channel alike.
+const PER_CHANNEL: i64 = 48;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Programme {
@@ -30,8 +34,28 @@ pub(crate) struct Channel {
     pub item: BaseItemDto,
     /// As the tuner numbers it (`"7"`, `"7.1"`); empty when it has none.
     pub number: String,
-    pub now: Option<Programme>,
-    pub next: Option<Programme>,
+    /// In start order and never overlapping, from the one on air when the guide was read (if
+    /// any); none has ended by then.
+    pub programmes: Vec<Programme>,
+}
+
+impl Channel {
+    /// The programme on air `at_ms` after the guide was read.
+    pub(crate) fn on_at(&self, at_ms: i64) -> Option<&Programme> {
+        self.programmes.iter().find(|p| p.start_ms <= at_ms && at_ms < p.end_ms)
+    }
+
+    /// The first programme to start after `at_ms`.
+    pub(crate) fn after(&self, at_ms: i64) -> Option<&Programme> {
+        self.programmes.iter().find(|p| p.start_ms > at_ms)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Guide {
+    pub channels: Vec<Channel>,
+    /// The moment the guide was read, in Unix seconds: programme time 0.
+    pub read_unix_s: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +82,7 @@ struct Page {
 }
 
 /// Read the guide from `sid`'s signed-in user. A server with no Live TV answers no channels.
-pub(crate) fn guide(sid: ServerId) -> Result<Vec<Channel>, Error> {
+pub(crate) fn guide(sid: ServerId) -> Result<Guide, Error> {
     let session = SignedIn::capture(sid)?;
     let read = |path: String| -> Result<Vec<BaseItemDto>, Error> {
         let body = session.send(Method::Get, &path, None)?;
@@ -69,19 +93,21 @@ pub(crate) fn guide(sid: ServerId) -> Result<Vec<Channel>, Error> {
         .s("EnableImageTypes", "Primary").build())?;
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    // The next programme is a nicety: a guide that will not say leaves it out, not the channels.
+    // The schedule is a nicety: a guide that will not say leaves the programmes out, not the
+    // channels, and each keeps the one on now that the channel list carried.
     let upcoming = if channels.is_empty() { Vec::new() } else {
         read(Q::new("/LiveTv/Programs").s("UserId", &session.user)
-            .s("MinStartDate", &iso(now_s)).s("MaxStartDate", &iso(now_s + LOOKAHEAD_S))
+            .s("MinEndDate", &iso(now_s)).s("MaxStartDate", &iso(now_s + HORIZON_S))
             .s("SortBy", "StartDate").s("Fields", "Overview").b("EnableImages", false)
-            .b("EnableUserData", false).i("Limit", 4 * channels.len() as i64).build())
+            .b("EnableUserData", false).i("Limit", PER_CHANNEL * channels.len() as i64).build())
             .unwrap_or_default()
     };
-    Ok(assemble(channels, &upcoming, now_s))
+    Ok(Guide { channels: assemble(channels, &upcoming, now_s), read_unix_s: now_s })
 }
 
-/// The channels, each with its programme now (the server's `CurrentProgram`) and its first
-/// programme of `upcoming` that starts after that one ends (or after `now_s`, with none on).
+/// The channels, each with its programmes of `upcoming` and its `CurrentProgram`, in start order:
+/// none that has ended by `now_s`, and none overlapping one that starts before it (a guide that
+/// lists two at once keeps the earlier).
 fn assemble(channels: Vec<BaseItemDto>, upcoming: &[BaseItemDto], now_s: i64) -> Vec<Channel> {
     let programme = |p: &BaseItemDto| -> Option<Programme> {
         let start = iso_to_unix(p.start_date.as_deref()?);
@@ -94,14 +120,17 @@ fn assemble(channels: Vec<BaseItemDto>, upcoming: &[BaseItemDto], now_s: i64) ->
         })
     };
     channels.into_iter().map(|mut item| {
-        let now = item.current_program.take().and_then(|p| programme(&p)).filter(|p| p.end_ms > 0);
-        let after = now.as_ref().map_or(0, |p| p.end_ms);
-        let next = upcoming.iter()
-            .filter(|p| p.channel_id.as_deref() == Some(item.id.as_str()))
-            .filter_map(programme)
-            .filter(|p| p.start_ms >= after)
-            .min_by_key(|p| p.start_ms);
-        Channel { number: item.number.clone().unwrap_or_default(), item, now, next }
+        let mut all: Vec<Programme> = item.current_program.take().and_then(|p| programme(&p)).into_iter()
+            .chain(upcoming.iter().filter(|p| p.channel_id.as_deref() == Some(item.id.as_str()))
+                .filter_map(programme))
+            .filter(|p| p.end_ms > 0)
+            .collect();
+        all.sort_by_key(|p| (p.start_ms, p.end_ms));
+        let mut programmes: Vec<Programme> = Vec::with_capacity(all.len());
+        for p in all {
+            if programmes.last().is_none_or(|last| p.start_ms >= last.end_ms) { programmes.push(p); }
+        }
+        Channel { number: item.number.clone().unwrap_or_default(), item, programmes }
     }).collect()
 }
 
@@ -139,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn each_channel_carries_its_programme_now_and_the_one_after_it() {
+    fn each_channel_carries_its_programmes_in_order_from_the_one_on_now() {
         let now = iso_to_unix("2026-12-07T04:40:00Z");
         let mut one = BaseItemDto { id: "c1".into(), name: "One".into(), number: Some("1".into()), ..Default::default() };
         one.current_program = Some(Box::new(programme("c1", "Test Card Hour", "2026-12-07T04:00:00Z", "2026-12-07T05:00:00Z")));
@@ -151,14 +180,31 @@ mod tests {
             programme("c2", "Sooner on two", "2026-12-07T05:00:00Z", "2026-12-07T06:00:00Z"),
         ];
         let guide = assemble(vec![one, two], &upcoming, now);
+        let names = |c: &Channel| c.programmes.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
         assert_eq!(guide.iter().map(|c| c.item.name.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
         assert_eq!(guide[0].number, "1");
-        assert_eq!(guide[0].now, Some(Programme { name: "Test Card Hour".into(), overview: String::new(),
+        assert_eq!(names(&guide[0]), ["Test Card Hour", "The Tone Show", "Bars After Dark"]);
+        assert_eq!(guide[0].on_at(0), Some(&Programme { name: "Test Card Hour".into(), overview: String::new(),
             start_ms: -40 * 60_000, end_ms: 20 * 60_000 }));
-        assert_eq!(guide[0].next.as_ref().map(|p| (p.name.as_str(), p.start_ms)), Some(("The Tone Show", 20 * 60_000)));
+        assert_eq!(guide[0].after(0).map(|p| (p.name.as_str(), p.start_ms)), Some(("The Tone Show", 20 * 60_000)));
         // Nothing on air: the next is the soonest to start.
-        assert_eq!(guide[1].now, None);
-        assert_eq!(guide[1].next.as_ref().map(|p| p.name.as_str()), Some("Sooner on two"));
+        assert_eq!(guide[1].on_at(0), None);
+        assert_eq!(names(&guide[1]), ["Sooner on two", "Later on two"]);
+    }
+
+    /// The schedule repeats the programme on now, and a guide may list two at once: each shows once.
+    #[test]
+    fn a_programme_listed_twice_or_overlapping_shows_once() {
+        let now = iso_to_unix("2026-12-07T04:40:00Z");
+        let mut one = BaseItemDto { id: "c1".into(), ..Default::default() };
+        one.current_program = Some(Box::new(programme("c1", "On now", "2026-12-07T04:00:00Z", "2026-12-07T05:00:00Z")));
+        let upcoming = [
+            programme("c1", "On now", "2026-12-07T04:00:00Z", "2026-12-07T05:00:00Z"),
+            programme("c1", "Clash", "2026-12-07T04:30:00Z", "2026-12-07T05:30:00Z"),
+            programme("c1", "After", "2026-12-07T05:00:00Z", "2026-12-07T06:00:00Z"),
+        ];
+        let guide = assemble(vec![one], &upcoming, now);
+        assert_eq!(guide[0].programmes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["On now", "After"]);
     }
 
     #[test]
@@ -166,6 +212,6 @@ mod tests {
         let now = iso_to_unix("2026-12-07T05:10:00Z");
         let mut one = BaseItemDto { id: "c1".into(), ..Default::default() };
         one.current_program = Some(Box::new(programme("c1", "Over", "2026-12-07T04:00:00Z", "2026-12-07T05:00:00Z")));
-        assert_eq!(assemble(vec![one], &[], now)[0].now, None);
+        assert!(assemble(vec![one], &[], now)[0].programmes.is_empty());
     }
 }

@@ -417,14 +417,13 @@
   },
   "jellyfin.livetv.nothing_on": {
     "value": "No programme information",
-    "description": "Live TV tab: the selected channel has no programme on now in the guide"
+    "description": "Live TV guide: a channel with no programme information, in its row and in the readout"
   },
-  "jellyfin.livetv.next": {
-    "value": "Next, in {minutes} min: {name}",
+  "jellyfin.livetv.starts_in": {
+    "value": "Starts in {minutes} min",
     "args": {
-      "minutes": "i64",
-      "name": "str"
+      "minutes": "i64"
     },
-    "description": "Live TV tab: the programme after the current one; minutes until it starts and its name"
+    "description": "Live TV guide: the selected programme has not started yet; minutes until it does"
   }
 }
