@@ -68,3 +68,20 @@ fn art_at_its_tiles_aspect_is_untouched_and_a_poster_in_a_landscape_tile_is_crop
     // an undecoded texture answers the whole window, never a NaN
     assert_eq!(art_uv(&headshot("k"), 0.0, 0.0, cast_circle(1.0)), nj_gfx::gfx::UV_FULL);
 }
+
+/// A channel's logo is never cropped: whatever its shape, all of it lands inside the card, centred,
+/// with its own aspect.
+#[test]
+fn a_channel_logo_is_drawn_whole_and_centred_on_its_card() {
+    let card = Rect::new(100.0, 200.0, 250.0, 375.0);
+    for (tw, th) in [(400.0, 100.0), (100.0, 400.0), (300.0, 300.0)] {
+        let r = channel_logo_rect(card, tw, th);
+        assert!(r.x >= card.x && r.y >= card.y && r.x + r.w <= card.x + card.w + 0.01
+            && r.y + r.h <= card.y + card.h + 0.01, "{tw}x{th} spills: {r:?}");
+        assert!((r.w / r.h - tw / th).abs() < 0.01, "{tw}x{th} squashed: {r:?}");
+        assert!((r.cx() - card.cx()).abs() < 0.01 && (r.cy() - card.cy()).abs() < 0.01);
+    }
+    // A wide logo spans the inset width: a band across a portrait card, not a crop of it.
+    assert!((channel_logo_rect(card, 400.0, 100.0).w - 200.0).abs() < 0.01);
+    assert_eq!(channel_logo_rect(card, 0.0, 0.0), card.inset(25.0));
+}

@@ -649,6 +649,18 @@ pub(crate) fn card_art_request<'a>(art: &Art<'a>) -> Option<(u16, &'a str, c_int
     })
 }
 
+/// Where a channel's `tw`×`th` logo sits on its card `r`: the whole logo, aspect kept, centred
+/// inside the card less a margin of a tenth of its width — the CONTAIN fit, so a wide logo on a
+/// portrait card is a band across its middle rather than a crop of its centre. A source with no
+/// size yet answers the inset box itself.
+pub(crate) fn channel_logo_rect(r: Rect, tw: f32, th: f32) -> Rect {
+    let inner = r.inset(r.w * 0.1);
+    if !(tw > 0.0) || !(th > 0.0) || inner.w <= 0.0 || inner.h <= 0.0 { return inner; }
+    let k = (inner.w / tw).min(inner.h / th);
+    let (w, h) = (tw * k, th * k);
+    Rect::new(inner.cx() - w * 0.5, inner.cy() - h * 0.5, w, h)
+}
+
 /// The name a poster card draws on the neutral collection tile, when it draws one: a collection
 /// row whose server sent no `thumb`. A composite or custom thumb is artwork and draws as a poster.
 fn neutral_collection_name<'a>(m: Option<&TileFacts<'a>>) -> Option<&'a str> {
@@ -679,6 +691,19 @@ pub(crate) fn card_named(p: Painter, frame: Rect, art: Art, fan_name: Option<&st
     // screen nor its springs can forget to report a new positional expression.
     let image = resolve_card_art(p, r, &art);
     match art {
+        Art::Poster(Some(m)) if m.kind == TileKind::Channel => {
+            // A channel's picture is its logo, whatever its shape: drawn whole and centred on a
+            // plain card, never cropped. A channel without one (or still loading) is the card.
+            p.rrect_sheened(r, rad, theme::CARD_PLACEHOLDER);
+            let (t, tw, th) = image;
+            if t != 0 {
+                p.tex(t, channel_logo_rect(r, tw, th), 0.0, theme::TINT_WHITE);
+            } else if m.thumb.is_empty() {
+                let d = ((r.w * PERSON_GLYPH_RATIO) / 4.0).round() * 4.0;
+                crate::ui::icons::draw(p, crate::ui::icons::Icon::Play,
+                    Rect::new(r.cx() - d * 0.5, r.cy() - d * 0.5, d, d), theme::TEXT_TERTIARY);
+            }
+        }
         Art::Poster(m) => {
             // **The ROW's server, not the current one.** A `thumb` path is a key on the server that
             // issued it — image-transcode paths embed a server-local ratingKey — so a bare
