@@ -122,6 +122,7 @@ before `SDL_Init` (§5).
 | `8` | `sym` | `screens::search::SearchScreen::step`, while editing | backspace |
 | `156 \| 1<<30` | `sym` | `screens::search::SearchScreen::step`, while editing | the panel's **Clear all**. **Not producible from the evdev table** — it reaches us through the fork's own text/IME path, which is why it is measured but has no evdev provenance. |
 | `48..=57` | `sym` | `screens::profiles`, PIN keypad | type that digit into the PIN. `screens::profiles::digit_of` also reads the range out of `wcode`, where it is **not** a digit — §9. |
+| `48..=57` | `sym` | `appkit::channel_entry`, on the Live TV tab and over a playing Live TV channel | type a channel number: the tab selects the channel, the player tunes it; `0` typed first over the player tunes the previous channel when no number begins with 0. `sym` only, never `wcode`. |
 
 ### Swallowed
 

@@ -309,6 +309,7 @@ pub fn channel(it: &BaseItemDto) -> Metadata {
     let mut m = item(it, 0);
     m.kind = CHANNEL_KIND.into();
     m.summary = it.current_program.as_ref().map(|p| p.name.clone()).unwrap_or_default();
+    m.channel_number = it.number.clone().unwrap_or_default();
     m.media = vec![Media { part: vec![MediaPart { key: live_part(&it.id), ..Default::default() }], ..Default::default() }];
     m
 }

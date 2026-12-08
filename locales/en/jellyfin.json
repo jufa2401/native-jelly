@@ -441,5 +441,12 @@
   "jellyfin.livetv.later": {
     "value": "Later",
     "description": "Live TV channel list: heading over the selected channel's programmes after the one on now"
+  },
+  "jellyfin.livetv.no_channel": {
+    "value": "No channel {number}",
+    "args": {
+      "number": "str"
+    },
+    "description": "Live TV: the channel number typed on the remote's number keys matches no channel; {number} is the digits typed, such as 42"
   }
 }

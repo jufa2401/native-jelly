@@ -297,6 +297,10 @@ pub struct Metadata {
     pub content_rating: String,
     #[serde(default)]
     pub summary: String,
+    /// A Live TV channel's number as its tuner gives it (`"7"`, `"7.1"`), empty when it has none.
+    /// Jellyfin's (`jf::convert::channel`); Plex never sends one.
+    #[serde(skip)]
+    pub channel_number: String,
     /// A collection's member order, as its owner set it in Plex: `0` release date, `1`
     /// alphabetical, `2` custom (python-plexapi's `Collection.collectionSort`). Absent on every
     /// other row, and on a collection whose server did not send it.

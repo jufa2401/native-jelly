@@ -490,6 +490,40 @@ fn the_channel_rocker_tunes_the_queue_neighbours() {
     assert_eq!((rk(&ps, true), rk(&ps, false)), (None, None), "a film is not tuned");
 }
 
+/// Number entry and the previous-channel key tune a channel the queue holds, never the one playing.
+#[test]
+fn a_typed_channel_is_tuned_from_the_queue() {
+    let _g = nj_base::testlock::serial();
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let channel = |rk: &str| crate::catalog::QueueRow {
+        item_id: rk.parse().unwrap(),
+        sid: ServerId::from_raw(0),
+        rk: rk.into(),
+        kind: crate::jf::convert::CHANNEL_KIND.into(),
+        part: crate::jf::convert::live_part(&format!("{rk:0>32}")),
+        ..Default::default()
+    };
+    ps.request = Some(PlaybackRequest {
+        sid: ServerId::from_raw(0),
+        rk: "2".into(),
+        part: crate::jf::convert::live_part(&format!("{:0>32}", 2)),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: "Two".into(),
+        ctx: String::new(),
+        preview: false,
+        tracks: None,
+    });
+    ps.cur_sid = ServerId::from_raw(0);
+    ps.cur_rk = "2".into();
+    ps.queue = vec![channel("1"), channel("2"), channel("3")];
+    assert_eq!(crate::route::queued_channel(&ps, "3").map(|r| r.rk), Some("3".into()));
+    assert!(crate::route::queued_channel(&ps, "2").is_none(), "the channel playing");
+    assert!(crate::route::queued_channel(&ps, "9").is_none(), "not in the queue");
+    ps.request.as_mut().unwrap().part = "/library/parts/1/file.mkv".into();
+    assert!(crate::route::queued_channel(&ps, "3").is_none(), "a film tunes nothing");
+}
+
 fn rk(ps: &crate::route::PlaybackSession, up: bool) -> Option<String> {
     crate::route::adjacent_channel(ps, up).map(|r| r.rk)
 }

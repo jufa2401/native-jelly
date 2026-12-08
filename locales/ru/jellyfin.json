@@ -102,5 +102,6 @@
   "jellyfin.livetv.channels": "Каналы",
   "jellyfin.livetv.guide": "Телегид",
   "jellyfin.livetv.on_now": "Сейчас в эфире",
-  "jellyfin.livetv.later": "Далее"
+  "jellyfin.livetv.later": "Далее",
+  "jellyfin.livetv.no_channel": "Нет канала {number}"
 }

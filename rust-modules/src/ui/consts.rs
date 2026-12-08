@@ -471,9 +471,10 @@ pub fn page_dir(sym: c_uint, wcode: c_uint) -> Option<c_int> {
 /// that settles both.
 ///
 /// **It still OVER-approximates in one place** and the alternative is worse. A digit is bound only
-/// on the PIN pad, so a number press on Home or during playback answers `true` here and still wakes
-/// the HUD. Narrowing that means making this route-aware, i.e. a second copy of the ladder's own
-/// order — the exact duplication [`page_dir`] was written to end. A number key is also, unlike a
+/// on the PIN pad, the Live TV tab and a playing Live TV channel (`appkit::channel_entry`), so a
+/// number press on Home or during other playback answers `true` here and still wakes the HUD.
+/// Narrowing that means making this route-aware, i.e. a second copy of the ladder's own order — the
+/// exact duplication [`page_dir`] was written to end. A number key is also, unlike a
 /// colour button, a key this app really does bind, so calling it bound is honest.
 pub fn is_bound(sym: c_uint, wcode: c_uint) -> bool {
     classify(sym, wcode) != Key::Other

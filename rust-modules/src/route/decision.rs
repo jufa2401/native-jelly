@@ -9338,6 +9338,39 @@ pub(crate) fn adjacent_channel(ps: &PlaybackSession, up: bool) -> Option<crate::
         .then(|| row.clone())
 }
 
+/// A playing Live TV channel's lineup, in the server's order (`jf::playback::create_play_queue`):
+/// what the player's number entry types against. Empty for anything that is not live.
+pub(crate) fn channel_lineup(ps: &PlaybackSession) -> &[crate::catalog::QueueRow] {
+    if is_live(ps) { &ps.queue } else { &[] }
+}
+
+/// A session playing Live TV channel `playing` from a queue of `(rk, number)` channels, for the
+/// player screen's number-entry tests (the session's fields are this module's).
+#[cfg(test)]
+pub(crate) fn live_session_for_test(channels: &[(&str, &str)], playing: &str) -> PlaybackSession {
+    let part = |rk: &str| crate::jf::convert::live_part(&format!("{rk:0>32}"));
+    let mut ps = PlaybackSession::IDLE;
+    ps.request = Some(PlaybackRequest { sid: ServerId::from_raw(0), rk: playing.into(), part: part(playing),
+        vcodec: String::new(), acodec: String::new(), title: String::new(), ctx: String::new(), preview: false,
+        tracks: None });
+    ps.cur_sid = ServerId::from_raw(0);
+    ps.cur_rk = playing.into();
+    ps.queue = channels.iter().map(|(rk, number)| crate::catalog::QueueRow {
+        sid: ServerId::from_raw(0), rk: (*rk).into(), kind: crate::jf::convert::CHANNEL_KIND.into(),
+        title: format!("Channel {number}"), channel_number: (*number).into(), part: part(rk), ..Default::default()
+    }).collect();
+    ps
+}
+
+/// The channel `rk` in a playing Live TV channel's queue, which the player's number entry and its
+/// previous-channel key tune: `None` for the channel already playing, one the queue does not hold
+/// (it has not landed, or was rebuilt without it) and any session that is not live.
+pub(crate) fn queued_channel(ps: &PlaybackSession, rk: &str) -> Option<crate::catalog::QueueRow> {
+    if !is_live(ps) || rk == cur_rk(ps) { return None; }
+    ps.queue.iter().find(|row| row.rk == rk && row.kind == crate::jf::convert::CHANNEL_KIND
+        && row.sid == cur_sid(ps)).cloned()
+}
+
 /// Clone at the activation boundary, before teardown retires the outgoing queue.
 pub(crate) fn adjacent_episode(ps: &PlaybackSession, forward: bool) -> Option<UpNext> {
     let available = episode_neighbours(ps);

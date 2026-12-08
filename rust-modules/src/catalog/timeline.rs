@@ -82,6 +82,9 @@ pub struct QueueRow {
     /// `summary` — for a Live TV channel, the programme on air (`jf::convert::channel`), which the
     /// channel's context line names when it is tuned from the queue.
     pub summary: String,
+    /// A Live TV channel's number (`Metadata::channel_number`), which the player's number entry
+    /// types; empty for anything else and for a channel its tuner did not number.
+    pub channel_number: String,
     pub vcodec: String,
     pub acodec: String,
 }
@@ -125,6 +128,7 @@ impl QueueRow {
             resume_ms: m.view_offset,
             part,
             summary: m.summary,
+            channel_number: m.channel_number,
             vcodec,
             acodec,
         }

@@ -267,6 +267,9 @@ pub(crate) enum PlayerReq {
     /// CH▲ (`up`) or CH▼ on a Live TV channel: tune the neighbouring channel
     /// (`route::adjacent_channel`). Nothing happens while the channel list has not landed.
     Tune { up: bool },
+    /// A channel typed on the number keys, or the previous channel: tune the channel `rk` from the
+    /// playing channel's queue (`route::queued_channel`).
+    TuneTo { rk: String },
     /// **Leave the player** — the one ritual the STOP key, a BACK with nothing else open, and the
     /// failure read-out's own BACK escape all perform (`exit_player`; restructure phase 12,
     /// replacing `app/run.rs`'s direct calls to it from the player's own key arms).
@@ -2334,7 +2337,10 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // The Live TV tab opens on a channel list beside the timeline guide: it records which view shows,
 // and the list's scroll.
 // Previous pin: 0xb9871b1eb6c8da41.
-const SCREEN_SHAPES_PIN: u64 = 0x6c023cc81806fc82;
+// The player and the Live TV tab record a channel number being typed; the player also the
+// previous channel, and the tab the channel the number reached.
+// Previous pin: 0x6c023cc81806fc82.
+const SCREEN_SHAPES_PIN: u64 = 0x39e01c6cdad27075;
 
 #[cfg(test)]
 mod arg_tests {

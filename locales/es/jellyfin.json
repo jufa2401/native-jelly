@@ -102,5 +102,6 @@
   "jellyfin.livetv.channels": "Canales",
   "jellyfin.livetv.guide": "Guía",
   "jellyfin.livetv.on_now": "Ahora",
-  "jellyfin.livetv.later": "Después"
+  "jellyfin.livetv.later": "Después",
+  "jellyfin.livetv.no_channel": "Ningún canal {number}"
 }

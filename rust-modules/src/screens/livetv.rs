@@ -32,6 +32,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use crate::catalog::ServerId;
 use crate::catalog_fetch::PmsMovie;
 use crate::jf::livetv::{Channel, Error, Guide, Programme};
+use crate::appkit::channel_entry::{self, NumberEntry};
 use crate::screens::registry::{tile_facts, AppFx, AppLike, ContentReq, HomeTab, PlayIntent};
 use crate::ui::card_row;
 use crate::ui::consts::{MARGIN_X, MARGIN_Y, SCR_H, SCR_W};
@@ -52,7 +53,7 @@ use nj_machine::present::{PresentEvent, Provenance};
 use nj_platform::i18n::msg;
 
 pub(crate) const NAME: &str = "livetv";
-pub(crate) const SHAPE: &str = "LiveTv{sid:u32,busy:bool,failed:bool,age:?u32,guide:bool,read:i64,offset:i64,channels:[{id:str,name:str,number:str,thumb:str,programmes:[{name:str,start:i64,end:i64}]}],scroll:f32,velocity:f32,pan:f32,pan_velocity:f32,list_scroll:f32,list_velocity:f32}";
+pub(crate) const SHAPE: &str = "LiveTv{sid:u32,busy:bool,failed:bool,age:?u32,guide:bool,read:i64,offset:i64,channels:[{id:str,name:str,number:str,thumb:str,programmes:[{name:str,start:i64,end:i64}]}],scroll:f32,velocity:f32,pan:f32,pan_velocity:f32,list_scroll:f32,list_velocity:f32,typed:str,jump:Option<u32>}";
 
 /// How old the guide may grow before it is read again.
 pub(crate) const REFRESH_MS: u32 = 5 * 60 * 1000;
@@ -194,6 +195,11 @@ pub(crate) struct LiveTvScreen {
     previewing: Option<String>,
     /// Whether the last draw cut the window for a picture, so the page redraws when that changes.
     hole: bool,
+    /// A channel number being typed on the remote's number keys.
+    typing: NumberEntry,
+    /// The channel the number typed reached: [`Focusable::reconcile`] moves the selection to it,
+    /// and the first frame that finds it there (or any key) lets go.
+    jump: Option<usize>,
 }
 
 /// The selected cell's readout, in the words the screen draws.
@@ -335,7 +341,8 @@ impl LiveTvScreen {
         Self { entry, sid, rows: Vec::new(), receipt: None, failed: false, landed: None, answered: 0, read_unix_s: 0,
             offset_s: 0, now: 0, ground: RouteGround::new(), ground_ready: false,
             view: Show::Channels, scroll: crate::ui::Spring::at(0.0), pan: crate::ui::Spring::at(0.0),
-            list_scroll: crate::ui::Spring::at(0.0), rest: Rest::default(), previewing: None, hole: false }
+            list_scroll: crate::ui::Spring::at(0.0), rest: Rest::default(), previewing: None, hole: false,
+            typing: NumberEntry::default(), jump: None }
     }
 
     fn key(&self, elem: u32) -> FocusKey<u32> { FocusKey { entry: self.entry, elem } }
@@ -386,6 +393,33 @@ impl LiveTvScreen {
     }
 
     /// The cell `channel` lands on at `at`.
+    /// The channel the focus is on, in either view.
+    fn focused_channel(&self, focus: &FocusRead<u32>) -> Option<usize> {
+        match self.view {
+            Show::Channels => self.list_selection(focus),
+            Show::Guide => self.selection(focus).map(|cell| cell.channel),
+        }
+    }
+
+    /// A key for number entry, while the channels have focus: digits type a channel number, which
+    /// selects that channel once taken; OK takes it now and BACK drops it. Any other key lets the
+    /// typing go. `true` when the key was number entry's.
+    fn number_key(&mut self, key: Key, sym: u32, edge: Edge, focus: &FocusRead<u32>) -> bool {
+        if !self.typing.open() && self.focused_channel(focus).is_none() { return false; }
+        if edge == Edge::Down { self.jump = None; }
+        let take = |step| match step { channel_entry::Step::Take(at) => Some(at), _ => None };
+        if let Some(d) = channel_entry::digit(sym) {
+            if edge == Edge::Down { self.jump = take(self.typing.press(d, self.now, numbers(&self.rows))); }
+            return true;
+        }
+        if !self.typing.open() { return false; }
+        match key {
+            Key::Ok => { if edge == Edge::Down { self.jump = take(self.typing.ok(numbers(&self.rows))); } true }
+            Key::Back => { if edge == Edge::Down { self.typing.cancel(); } true }
+            _ => { self.typing.cancel(); false }
+        }
+    }
+
     fn landing(&self, channel: usize, at: i64) -> Cell {
         let programmes = &self.rows[channel].channel.programmes;
         Cell { channel, programme: programme_at(programmes, at, self.age_ms()) }
@@ -1021,6 +1055,9 @@ impl LiveTvScreen {
     }
 }
 
+/// Each channel's number, in the page's order: what number entry types against.
+fn numbers(rows: &[Row]) -> impl Iterator<Item = &str> + Clone { rows.iter().map(|row| row.channel.number.as_str()) }
+
 impl<H: AppLike> Machine<H> for LiveTvScreen {
     type Ev = ScreenEvent<H>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
@@ -1039,6 +1076,10 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
                 let list = self.list_target(self.list_selection(&cx.focus));
                 self.list_scroll.step(list, STYLE.k_scroll, t.dt());
                 self.preview_tick(t.dt(), &cx.focus, fx);
+                if self.jump.is_some_and(|at| self.focused_channel(&cx.focus) == Some(at)) { self.jump = None; }
+                let open = self.typing.open();
+                if let channel_entry::Step::Take(at) = self.typing.tick(t.ms, numbers(&self.rows)) { self.jump = Some(at); }
+                if open != self.typing.open() { fx.invalidate(Provenance::Input); }
                 if self.picture() != self.hole { fx.invalidate(Provenance::Input); }
                 if (self.scroll.pos - scroll).abs() > 0.25 || self.scroll.vel.abs() > 0.5
                     || (self.pan.pos - pan).abs() > 0.01 || self.pan.vel.abs() > 0.05
@@ -1054,6 +1095,9 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
             }
             ScreenEvent::FocusMoved { .. } => fx.invalidate(Provenance::Input),
             ScreenEvent::Input(input) => match &input.kind {
+                InputKind::Key { key, sym, edge, .. } if self.number_key(*key, *sym, *edge, &cx.focus) => {
+                    fx.invalidate(Provenance::Input);
+                }
                 InputKind::Key { key: Key::Back, edge: Edge::Down, .. } => {
                     fx.push(Fx::App(AppFx::Content(ContentReq::Back)));
                 }
@@ -1139,6 +1183,12 @@ impl<H: AppLike> Focusable<H> for LiveTvScreen {
         } else { None }
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
+        if let Some(at) = self.jump.filter(|&at| at < self.rows.len()) {
+            return self.key(match self.view {
+                Show::Channels => Self::row_elem(at),
+                Show::Guide => self.elem(self.landing(at, self.age_ms())),
+            });
+        }
         if self.group(want.elem).is_some() { return want; }
         // The selected programme has ended: what its channel airs now takes its place.
         match (self.view, self.lapsed(want.elem)) {
@@ -1186,6 +1236,10 @@ impl<H: AppLike> Screen<H> for LiveTvScreen {
         }
         self.ground_ready = f.page_alpha >= 0.995;
         self.draw_page(f);
+        if self.typing.open() {
+            let reach = self.typing.best(numbers(&self.rows)).map(|at| self.rows[at].movie.title.as_str());
+            channel_entry::draw(f.painter, &self.typing, reach, f.measure);
+        }
     }
     fn ground_ready(&self) -> bool { self.ground_ready }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
@@ -1205,6 +1259,7 @@ impl LogicalState for LiveTvScreen {
         }
         c.f32(self.scroll.pos).f32(self.scroll.vel).f32(self.pan.pos).f32(self.pan.vel)
             .f32(self.list_scroll.pos).f32(self.list_scroll.vel);
+        c.str(self.typing.typed()).option(self.jump, |c, at| { c.u32(at as u32); });
     }
     fn probe(&self, out: &mut String) {
         let programmes: usize = self.rows.iter().map(|r| r.channel.programmes.len()).sum();
@@ -1408,6 +1463,32 @@ mod tests {
         // No channels: the toolbar is Retry alone.
         let none = guide(1_765_092_600, vec![]);
         assert_eq!(none.tools(), &[RETRY]);
+    }
+
+    /// A channel number typed while the channels have focus selects that channel: at once when no
+    /// other number goes on from it, else on OK. BACK drops the digits without leaving the tab, and
+    /// a key's release does not undo its press. On the toolbar, digits are not number entry's.
+    #[test]
+    fn typing_a_number_selects_its_channel() {
+        let numbered = |n: &str| Channel { number: n.into(), ..channel() };
+        let mut screen = guide(1_765_092_600, vec![numbered("1"), numbered("12"), numbered("3")]);
+        let on = |elem| FocusRead { current: Some(FocusKey { entry: EntryId(7), elem }), ..Default::default() };
+        let row = on(LiveTvScreen::row_elem(2));
+        let digit = |d: char| d as u32;
+        assert!(screen.number_key(Key::Other, digit('1'), Edge::Down, &row));
+        assert_eq!(screen.jump, None, "1 may still be 12");
+        assert!(screen.number_key(Key::Other, digit('2'), Edge::Down, &row));
+        assert!(screen.number_key(Key::Other, digit('2'), Edge::Up, &row));
+        assert_eq!(screen.jump, Some(1));
+        assert!(screen.number_key(Key::Other, digit('1'), Edge::Down, &row));
+        assert!(screen.number_key(Key::Ok, 0, Edge::Down, &row));
+        assert_eq!(screen.jump, Some(0), "OK takes the exact number");
+        assert!(screen.number_key(Key::Other, digit('3'), Edge::Down, &row));
+        assert_eq!(screen.jump, Some(2));
+        assert!(screen.number_key(Key::Other, digit('1'), Edge::Down, &row));
+        assert!(screen.number_key(Key::Back, 0, Edge::Down, &row), "BACK answers the digits");
+        assert!(!screen.typing.open());
+        assert!(!screen.number_key(Key::Other, digit('1'), Edge::Down, &on(SHOW_GUIDE)));
     }
 
     /// Moving between channels lands on what airs at the selection's time, as down a printed guide.

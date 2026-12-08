@@ -1240,8 +1240,9 @@ impl Jf<'_> {
 
     /// A bounded episode neighbourhood in the server's series order. Every episode start
     /// refreshes it, so Previous survives Next/Up Next without retaining a stale Plex queue.
-    /// A Live TV channel's queue is the channels either side of it in the server's channel order
-    /// ([`channel_neighbourhood`]), which CH▲ / CH▼ tune, whatever `continuous` says.
+    /// A Live TV channel's queue is the server's whole channel lineup, in its order
+    /// ([`channel_queue`]): CH▲ / CH▼ tune its neighbours and the player's number entry types any
+    /// channel in it, whatever `continuous` says.
     /// Movies, extras and unavailable neighbourhoods remain a one-item queue.
     pub fn create_play_queue(&self, rk: &str, continuous: bool) -> Option<MediaContainer> {
         let guid = self.guid(rk)?;
@@ -1256,7 +1257,7 @@ impl Jf<'_> {
                 .s("ImageTypeLimit", "1").s("EnableImageTypes", "Primary").build());
             let channels = r.map(|r| r.items).unwrap_or_default();
             if let Some(at) = channels.iter().position(|c| ids::normalize(&c.id) == guid) {
-                rows = channel_neighbourhood(&channels, at).into_iter().map(convert::channel).collect();
+                rows = channel_queue(&channels, at).into_iter().map(convert::channel).collect();
             }
         } else if continuous && it.kind == "Episode" {
             if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {
@@ -1286,6 +1287,17 @@ impl Jf<'_> {
             ..Default::default()
         })
     }
+}
+
+/// The most channels a channel's queue holds. A lineup this size is the whole of any real tuner's;
+/// a larger one (a many-thousand-channel IPTV list) keeps only the neighbourhood, so the rocker
+/// still works and number entry finds nothing it cannot tune.
+const CHANNEL_QUEUE_MAX: usize = 1000;
+
+/// A channel's queue: the whole lineup in order while it fits [`CHANNEL_QUEUE_MAX`], else
+/// [`channel_neighbourhood`].
+fn channel_queue<T>(channels: &[T], at: usize) -> Vec<&T> {
+    if channels.len() <= CHANNEL_QUEUE_MAX { channels.iter().collect() } else { channel_neighbourhood(channels, at) }
 }
 
 /// The channel at `at` with the one before and the one after it, in order, wrapping at both ends so
@@ -1327,6 +1339,16 @@ mod tests {
         assert_eq!(at(3), [3, 4, 1], "the last channel's next is the first");
         assert_eq!(channel_neighbourhood(&[7, 8], 1).into_iter().copied().collect::<Vec<_>>(), [8, 7]);
         assert_eq!(channel_neighbourhood(&[7], 0).into_iter().copied().collect::<Vec<_>>(), [7]);
+    }
+
+    /// The queue is the whole lineup, so number entry can reach any channel; past the cap it falls
+    /// back to the neighbourhood.
+    #[test]
+    fn a_channel_queue_is_the_whole_lineup_up_to_the_cap() {
+        let list: Vec<usize> = (0..5).collect();
+        assert_eq!(channel_queue(&list, 3).into_iter().copied().collect::<Vec<_>>(), list);
+        let big: Vec<usize> = (0..CHANNEL_QUEUE_MAX + 1).collect();
+        assert_eq!(channel_queue(&big, 0).into_iter().copied().collect::<Vec<_>>(), [CHANNEL_QUEUE_MAX, 0, 1]);
     }
 
     /// A channel's queue row plays its live part and carries the programme on air.
