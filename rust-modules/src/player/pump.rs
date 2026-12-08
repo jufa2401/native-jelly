@@ -7,7 +7,7 @@ use super::engine::{
 use super::shared::{HlsPauseCompletion, HlsPrimeKind, HlsSeekPause, Stage};
 use super::{seek_mode, SeekMode, ACB_OK, SHARED, TX};
 use nj_base::task::MainThread;
-use std::os::raw::c_char;
+use std::os::raw::{c_char, c_long};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::time::Duration;
 
@@ -347,13 +347,23 @@ fn maybe_begin_hls_rebuffer(ps: &crate::route::PlaybackSession, mt: &MainThread,
 /// authoring canvas for both would do. The coded size comes from the demuxer, the only thing that
 /// knows it for certain; before it has published, the canvas is the least-wrong fallback and the
 /// caller re-places once the real one arrives.
+/// Where the plane shows, on the 1920x1080 canvas, and whether that is the whole screen: a Live TV
+/// preview's window ([`super::preview::window`]), else all of it.
+fn plane_rect() -> (i32, i32, i32, i32, bool) {
+    match super::preview::window() {
+        Some(w) => (w.x, w.y, w.w, w.h, false),
+        None => (0, 0, 1920, 1080, true),
+    }
+}
+
 fn place_exported(mt: &MainThread, eng: &mut super::engine::Engine) {
     if super::sink().window_mode() != super::VP_EXPORTED {
         return;
     }
     let (w, h) = SHARED.video_raster();
     let src = if w > 0 && h > 0 { (w, h) } else { (1920, 1080) };
-    let rv = unsafe { super::sink().place_window(mt, src.0, src.1, 0, 0, 1920, 1080) };
+    let (x, y, w, h, _) = plane_rect();
+    let rv = unsafe { super::sink().place_window(mt, src.0, src.1, x, y, w, h) };
     eng.placed_src = src;
     // RECORD it, do not merely log it. These three fields had no writer anywhere in the tree, so
     // `dg_place_rv` sat at its `i32::MIN` "never called" sentinel for the life of the process and
@@ -1861,7 +1871,10 @@ pub(crate) fn pump(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapt
             if rv != -1 {
                 // -1 = client-side isJsonError reject; else accepted
                 eng.video_info_sent = true;
-                unsafe { super::sink().plane_start(mt, 0, 0, 1920, 1080) };
+                let (x, y, w, h, full) = plane_rect();
+                unsafe {
+                    super::sink().plane_start(mt, c_long::from(x), c_long::from(y), c_long::from(w), c_long::from(h), full)
+                };
                 eng.stage = Stage::Streaming;
                 super::log("setMediaVideoData sent → window+PLAYING");
             }

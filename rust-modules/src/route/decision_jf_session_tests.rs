@@ -719,6 +719,48 @@ fn retiring_a_replaced_live_playback_closes_its_live_stream() {
     assert!(posts(&seen, "/Sessions/Playing/Stopped").is_empty(), "{seen:?}");
 }
 
+/// **A Live TV preview ends what it opened, and reports nothing.** The channel list's preview window
+/// tunes the channel like a playback does, and a preview's stop writes nothing to the account — but
+/// the tuner it opened and any conversion it played through are the server's, and they must end
+/// with it, or every channel rested on keeps a consumer open.
+#[test]
+fn stopping_a_live_preview_closes_its_live_stream_and_reports_nothing() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let lb = loopback(live_info());
+    negotiate_direct(&lb);
+    ps.cur_sid = lb.sid;
+    ps.sess = "jf-remote".into();
+    ps.preview = true;
+    ps.request = Some(PlaybackRequest {
+        sid: lb.sid,
+        rk: jf_rk(),
+        part: "/LiveTv/Channels/ch1".into(),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: "Channel".into(),
+        ctx: String::new(),
+        preview: true,
+        tracks: None,
+    });
+    scrobble_stop(&mut ps, None, None, false);
+    assert!(lb.await_line("/LiveStreams/Close"), "the preview's stop closed nothing");
+    let seen = lb.finish();
+
+    assert_eq!(live_closes(&seen).len(), 1, "{seen:?}");
+    assert_eq!(query_param(&live_closes(&seen)[0].line, "liveStreamId"), Some(LIVE_STREAM_ID));
+    assert!(!seen.iter().any(|r| r.line.starts_with("POST /Sessions/Playing")), "{seen:?}");
+}
+
+/// A trailer preview opened nothing: its stop sends nothing at all.
+#[test]
+fn a_trailer_preview_releases_nothing() {
+    assert!(preview_release_identities(false, "jf-remote", "jf-remote").is_empty());
+    assert_eq!(preview_release_identities(true, "jf-remote", "jf-remote"), vec!["jf-remote".to_owned()]);
+    assert_eq!(preview_release_identities(true, "a", "b"), vec!["a".to_owned(), "b".to_owned()]);
+    assert_eq!(preview_release_identities(true, "", ""), Vec::<String>::new());
+}
+
 /// A file is not live: no `LiveStreamId` on its URL, nothing to close at its stop.
 #[test]
 fn a_file_has_no_live_stream_to_name_or_close() {

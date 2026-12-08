@@ -963,6 +963,10 @@ pub(crate) enum ContentReq {
         acodec: String,
         title: String,
     },
+    /// Preview a Live TV channel in `window`, the box beside the channel list: the same preview
+    /// machine as a hero's trailer (`player::preview`), shown in a window instead of the whole
+    /// screen. Does not push the player route; [`ContentReq::PreviewStop`] ends it.
+    LivePreview { channel: crate::catalog_fetch::PmsMovie, window: crate::player::preview::Window },
     /// Stop a hero preview and stay on the page.
     PreviewStop,
     /// **Pause or resume the live hero preview** — full-trailer mode's OK/PLAY/PAUSE. `Some(true)`

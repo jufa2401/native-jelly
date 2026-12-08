@@ -1402,7 +1402,10 @@ pub(super) fn build_stream(rk: &str, part: &str, vcodec: &str, acodec: &str, env
         plan.verdict = Some(PlayVerdict::Forced(ForcedFailure::Unauthorized));
         return plan;
     }
-    if env.preview && !crate::player::preview::accepts_direct_play(direct, !part.is_empty(), false) {
+    // A Live TV channel previews through whatever the server answered: a channel off an iptv
+    // playlist is HLS the panel cannot direct-play, and the conversion is what makes it watchable.
+    // Its stop ends that conversion and the tuner (`decision::release_preview`).
+    if env.preview && !live && !crate::player::preview::accepts_direct_play(direct, !part.is_empty(), false) {
         crate::player::log("preview: refused — not a direct play");
         let _ = client.transcode_stop(&session);
         return plan;

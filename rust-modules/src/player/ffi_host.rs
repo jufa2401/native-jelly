@@ -903,7 +903,7 @@ unsafe fn acb_send_atmos(_media_id: *const c_char) -> c_int {
     note_dispatch("acb_send_atmos");
     0 // 0 = no ACB / no symbol, which is exactly the host's situation
 }
-unsafe fn acb_start(_x: c_long, _y: c_long, _w: c_long, _h: c_long) {
+unsafe fn acb_start(_x: c_long, _y: c_long, _w: c_long, _h: c_long, _full: c_int) {
     #[cfg(test)]
     note_dispatch("acb_start");
 }
@@ -1028,8 +1028,8 @@ impl VideoSink for HostSink {
     unsafe fn plane_send_atmos(&self, _: &MainThread, media_id: *const c_char) -> c_int {
         acb_send_atmos(media_id)
     }
-    unsafe fn plane_start(&self, _: &MainThread, x: c_long, y: c_long, w: c_long, h: c_long) {
-        acb_start(x, y, w, h)
+    unsafe fn plane_start(&self, _: &MainThread, x: c_long, y: c_long, w: c_long, h: c_long, full: bool) {
+        acb_start(x, y, w, h, c_int::from(full))
     }
     unsafe fn plane_unload(&self, _: &MainThread) {
         acb_unload()

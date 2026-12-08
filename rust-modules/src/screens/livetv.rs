@@ -136,6 +136,9 @@ const PANEL_X: f32 = MARGIN_X + LIST_W + space::XL;
 const PANEL_W: f32 = SCR_W - MARGIN_X - PANEL_X;
 const PANEL_LOGO_W: f32 = 304.0;
 const PANEL_LOGO_H: f32 = PANEL_LOGO_W * 9.0 / 16.0;
+/// The preview window at the panel's head, 16:9 across the panel: the selected channel plays here
+/// once the selection has rested on it ([`crate::player::preview::DWELL_S`]), as on a set-top box.
+const VIDEO: Rect = Rect::new(PANEL_X, LIST_TOP, PANEL_W, (PANEL_W * 9.0 / 16.0) as i32 as f32);
 /// At most this many programmes under the panel's "Later".
 const LATER: usize = 3;
 
@@ -184,6 +187,13 @@ pub(crate) struct LiveTvScreen {
     pan: crate::ui::Spring,
     /// The channel list's vertical scroll (px).
     list_scroll: crate::ui::Spring,
+    /// How long the selection has rested on one channel, toward its preview.
+    rest: Rest,
+    /// The channel this page asked to preview ([`ContentReq::LivePreview`]), while that preview
+    /// lasts.
+    previewing: Option<String>,
+    /// Whether the last draw cut the window for a picture, so the page redraws when that changes.
+    hole: bool,
 }
 
 /// The selected cell's readout, in the words the screen draws.
@@ -240,12 +250,92 @@ fn programme_at(programmes: &[Programme], at: i64, after: i64) -> Option<usize> 
 
 fn press_scale(scale: f32) -> f32 { if scale > 0.0 { scale } else { 1.0 } }
 
+/// The most one tick adds to a rest (s). The loop sleeps while nothing on the page moves, so the
+/// first tick after a key press carries the whole idle stretch before it: counted whole, it would
+/// tune the channel the press only passed through (seen on the TV, 2026-12-08). Once a rest is
+/// counting, [`crate::ui::dwell::accumulate`] keeps the ticks coming at the frame rate.
+const REST_STEP: f32 = 0.1;
+
+/// **A rest on one channel.** Moving to another starts it again: three channels passed in a
+/// second each are three short rests, not one long one (seen on the TV, 2026-12-08).
+#[derive(Default)]
+struct Rest {
+    on: Option<String>,
+    secs: f32,
+}
+
+impl Rest {
+    /// The rest on `channel` with this tick's `dt` added, without counting it.
+    fn with(&self, channel: Option<&str>, dt: f32) -> f32 {
+        if self.on.as_deref() == channel { self.secs + rest_step(dt) } else { rest_step(dt) }
+    }
+
+    /// Count this tick toward the rest on `channel`; `note` keeps the ticks coming while it lasts.
+    fn count(&mut self, channel: Option<&str>, dt: f32, note: &mut dyn FnMut(PresentEvent)) {
+        if self.on.as_deref() != channel {
+            self.on = channel.map(str::to_owned);
+            self.secs = 0.0;
+        }
+        crate::ui::dwell::accumulate(&mut self.secs, rest_step(dt), note);
+    }
+
+    fn clear(&mut self) {
+        self.on = None;
+        self.secs = 0.0;
+    }
+}
+
+fn rest_step(dt: f32) -> f32 { dt.clamp(0.0, REST_STEP) }
+
+/// What the preview window does this tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewStep {
+    /// Nothing to do, and no rest to count: the preview is the selection's already, or none can
+    /// start (no channel, the engine is busy, the machine refuses this one).
+    Hold,
+    /// The preview playing is no longer the selection's.
+    Stop,
+    /// The selection is resting on a channel that can play: keep counting.
+    Rest,
+    /// The selection has rested long enough: ask for its preview.
+    Start,
+}
+
+/// **The preview window's rule.** `previewing` is the channel this page asked to preview (cleared
+/// once the machine is idle again, so a preview that ended on its own is asked for again after a
+/// rest), `want` the selection's, `occupied` whether a preview holds the engine, `blocked` whether
+/// the machine would refuse `want` (a channel that failed, the budget spent), and `rested` the rest
+/// with this tick's added. As on a set-top box, the window follows the selection, but only once it
+/// has stopped on a channel ([`crate::player::preview::DWELL_S`]): scrolling past channels tunes none.
+fn preview_step(previewing: Option<&str>, want: Option<&str>, occupied: bool, blocked: bool, rested: f32)
+    -> PreviewStep {
+    match (previewing, want) {
+        (Some(on), Some(want)) if on == want => PreviewStep::Hold,
+        (Some(_), _) => PreviewStep::Stop,
+        (None, Some(_)) if occupied || blocked => PreviewStep::Hold,
+        (None, Some(_)) if rested >= crate::player::preview::DWELL_S => PreviewStep::Start,
+        (None, Some(_)) => PreviewStep::Rest,
+        (None, None) => PreviewStep::Hold,
+    }
+}
+
+/// The screen less `hole`: the bands above and below it, and those either side of it.
+fn around(hole: Rect) -> impl Iterator<Item = Rect> {
+    let (x1, y1) = (hole.x + hole.w, hole.y + hole.h);
+    [
+        Rect::new(0.0, 0.0, SCR_W, hole.y),
+        Rect::new(0.0, y1, SCR_W, SCR_H - y1),
+        Rect::new(0.0, hole.y, hole.x, hole.h),
+        Rect::new(x1, hole.y, SCR_W - x1, hole.h),
+    ].into_iter().filter(|r| r.w > 0.0 && r.h > 0.0)
+}
+
 impl LiveTvScreen {
     pub(crate) fn new(entry: EntryId, sid: ServerId) -> Self {
         Self { entry, sid, rows: Vec::new(), receipt: None, failed: false, landed: None, answered: 0, read_unix_s: 0,
             offset_s: 0, now: 0, ground: RouteGround::new(), ground_ready: false,
             view: Show::Channels, scroll: crate::ui::Spring::at(0.0), pan: crate::ui::Spring::at(0.0),
-            list_scroll: crate::ui::Spring::at(0.0) }
+            list_scroll: crate::ui::Spring::at(0.0), rest: Rest::default(), previewing: None, hole: false }
     }
 
     fn key(&self, elem: u32) -> FocusKey<u32> { FocusKey { entry: self.entry, elem } }
@@ -551,6 +641,48 @@ impl LiveTvScreen {
         (w > 0.0).then(|| Rect::new(x0, self.row_y(cell.channel, scroll), w, ROW_H))
     }
 
+    /// The channel the preview window is for: the list's selection, else its first channel, in the
+    /// Channels view; none in the guide, which has no window.
+    fn preview_channel(&self, focus: &FocusRead<u32>) -> Option<usize> {
+        if self.view != Show::Channels || self.rows.is_empty() { return None; }
+        Some(self.list_selection(focus).unwrap_or(0))
+    }
+
+    /// **The preview window's clock, each tick** — [`preview_step`] decides, this performs it.
+    fn preview_tick<H: AppLike>(&mut self, dt: f32, focus: &FocusRead<u32>, fx: &mut Effects<'_, H>) {
+        let occupied = crate::player::preview::occupies();
+        if !occupied { self.previewing = None; }
+        let want = self.preview_channel(focus).and_then(|c| self.rows.get(c))
+            .filter(|row| !row.movie.part.is_empty());
+        let blocked = want.is_some_and(|row|
+            crate::player::preview::live_blocked(crate::route::item_sid(row.movie.sid), &row.movie.rk));
+        let want_rk = want.map(|row| row.movie.rk.as_str());
+        let rested = self.rest.with(want_rk, dt);
+        match preview_step(self.previewing.as_deref(), want_rk, occupied, blocked, rested) {
+            PreviewStep::Hold => self.rest.clear(),
+            PreviewStep::Stop => {
+                fx.push(Fx::App(AppFx::Content(ContentReq::PreviewStop)));
+                self.previewing = None;
+                self.rest.clear();
+            }
+            PreviewStep::Rest => self.rest.count(want_rk, dt, &mut |event| fx.note(event)),
+            PreviewStep::Start => {
+                let Some(row) = want else { return };
+                self.rest.clear();
+                self.previewing = Some(row.movie.rk.clone());
+                let window = crate::player::preview::Window {
+                    x: VIDEO.x as i32, y: VIDEO.y as i32, w: VIDEO.w as i32, h: VIDEO.h as i32,
+                };
+                fx.push(Fx::App(AppFx::Content(ContentReq::LivePreview { channel: row.movie.clone(), window })));
+            }
+        }
+    }
+
+    /// Whether the window shows this page's preview picture, so the page must leave it clear.
+    fn picture(&self) -> bool {
+        self.view == Show::Channels && self.previewing.is_some() && crate::player::preview::view().picture
+    }
+
     fn activate<H: AppLike>(&mut self, elem: u32, focus: &FocusRead<u32>, fx: &mut Effects<'_, H>) {
         if elem >= crate::ui::dispatch::STRIP_BASE {
             let request = match HomeTab::from_strip_elem(elem) {
@@ -662,9 +794,15 @@ impl LiveTvScreen {
     /// times, the time left, a meter and what it is about; then the programmes after it.
     fn draw_panel(&self, p: Painter, channel: usize, measure: &dyn Measure) {
         let row = &self.rows[channel];
-        let logo = Rect::new(PANEL_X, LIST_TOP, PANEL_LOGO_W, PANEL_LOGO_H);
-        card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(&row.movie))), logo, 1.0, &STYLE, None);
-        let mut y = LIST_TOP + PANEL_LOGO_H + space::MD;
+        // The window: the channel's logo on a plain box until its picture is up, then a hole the
+        // video plane shows through (`draw`).
+        if !self.hole {
+            p.rrect(VIDEO, LIST_RADIUS, LIST_RADIUS, theme::GUIDE_CELL);
+            let logo = Rect::new(VIDEO.x + (VIDEO.w - PANEL_LOGO_W) / 2.0, VIDEO.y + (VIDEO.h - PANEL_LOGO_H) / 2.0,
+                PANEL_LOGO_W, PANEL_LOGO_H);
+            card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(&row.movie))), logo, 1.0, &STYLE, None);
+        }
+        let mut y = VIDEO.y + VIDEO.h + space::MD;
         let name = if row.channel.number.is_empty() { row.movie.title.clone() }
             else { format!("{}  ·  {}", row.channel.number, row.movie.title) };
         let text = measure.fit_line(&name, PANEL_W, size::HEADLINE, true);
@@ -714,7 +852,7 @@ impl LiveTvScreen {
                 }
             }
         }
-        if later.is_empty() { return; }
+        if later.is_empty() || y + 44.0 + 40.0 > SCR_H - MARGIN_Y { return; }
         eyebrow(p, y, msg::jellyfin_livetv_later());
         y += 44.0;
         let time_w = later.iter().map(|pr| measure.width_str(&self.clock(pr.start_ms), size::BODY, false))
@@ -900,6 +1038,8 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
                 self.pan.step(pan, STYLE.k_scroll, t.dt());
                 let list = self.list_target(self.list_selection(&cx.focus));
                 self.list_scroll.step(list, STYLE.k_scroll, t.dt());
+                self.preview_tick(t.dt(), &cx.focus, fx);
+                if self.picture() != self.hole { fx.invalidate(Provenance::Input); }
                 if (self.scroll.pos - scroll).abs() > 0.25 || self.scroll.vel.abs() > 0.5
                     || (self.pan.pos - pan).abs() > 0.01 || self.pan.vel.abs() > 0.05
                     || (self.list_scroll.pos - list).abs() > 0.25 || self.list_scroll.vel.abs() > 0.5 {
@@ -1031,7 +1171,19 @@ impl<H: AppLike> Screen<H> for LiveTvScreen {
     fn crumb(&self, _: &Cx<'_, H>) -> Option<Cow<'_, str>> { None }
     fn prepare(&mut self, _: &mut Budget, _: &Cx<'_, H>) {}
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
-        self.ground.draw_default(f.painter);
+        self.hole = self.picture();
+        if self.hole {
+            // The preview's picture is on the video plane UNDER this surface: clear the surface
+            // transparent and lay the ground everywhere but the window (`gfx::frame_clear_through`).
+            nj_gfx::gfx::frame_clear_through();
+            let p = f.painter;
+            for band in around(VIDEO) {
+                let _scope = f.clip(p, band);
+                self.ground.draw_default(p.clipped(band));
+            }
+        } else {
+            self.ground.draw_default(f.painter);
+        }
         self.ground_ready = f.page_alpha >= 0.995;
         self.draw_page(f);
     }
@@ -1121,6 +1273,58 @@ mod tests {
         for ahead in (0..10 * HOUR_MS).step_by(7 * MINUTE_MS as usize) {
             let left = window_left(ahead);
             assert!(left <= ahead && ahead - left <= LEAD_MS && left % HALF_HOUR_MS == 0, "{ahead}: window at {left}");
+        }
+    }
+
+    #[test]
+    fn the_window_tunes_a_channel_only_once_the_selection_rests_on_it() {
+        let dwell = crate::player::preview::DWELL_S;
+        assert_eq!(preview_step(None, Some("a"), false, false, dwell / 2.0), PreviewStep::Rest);
+        assert_eq!(preview_step(None, Some("a"), false, false, dwell), PreviewStep::Start);
+        assert_eq!(preview_step(Some("a"), Some("a"), true, false, 0.0), PreviewStep::Hold, "it plays on");
+        assert_eq!(preview_step(Some("a"), Some("b"), true, false, 0.0), PreviewStep::Stop, "the selection moved");
+        assert_eq!(preview_step(Some("a"), None, true, false, 0.0), PreviewStep::Stop, "the guide has no window");
+        assert_eq!(preview_step(None, Some("b"), true, false, dwell), PreviewStep::Hold,
+            "the stopped preview still holds the engine");
+        assert_eq!(preview_step(None, Some("dead"), false, true, dwell), PreviewStep::Hold,
+            "a channel the machine refuses is never asked for");
+        assert_eq!(preview_step(None, None, false, false, dwell), PreviewStep::Hold);
+    }
+
+    #[test]
+    fn a_rest_is_on_one_channel_and_moving_on_starts_it_again() {
+        let mut rest = Rest::default();
+        let frame = 1.0 / 60.0;
+        for channel in ["a", "b", "c"] {
+            for _ in 0..(1.0 / frame) as usize { rest.count(Some(channel), frame, &mut |_| {}); }
+        }
+        assert!(rest.with(Some("c"), frame) < crate::player::preview::DWELL_S,
+            "a second on each of three channels is no rest on any");
+        assert!(rest.with(Some("d"), frame) <= REST_STEP, "a new channel starts from nothing");
+        for _ in 0..(1.5 / frame) as usize { rest.count(Some("c"), frame, &mut |_| {}); }
+        assert!(rest.with(Some("c"), frame) >= crate::player::preview::DWELL_S);
+        rest.clear();
+        assert!(rest.with(Some("c"), frame) <= REST_STEP);
+    }
+
+    #[test]
+    fn a_tick_after_an_idle_stretch_does_not_count_as_a_rest() {
+        let mut rested = 0.0;
+        rested += rest_step(30.0);
+        assert_eq!(preview_step(None, Some("passed"), false, false, rested), PreviewStep::Rest,
+            "a channel a key press only passed through is not tuned");
+        for _ in 0..((crate::player::preview::DWELL_S / (1.0 / 60.0)) as usize + 1) { rested += rest_step(1.0 / 60.0); }
+        assert_eq!(preview_step(None, Some("passed"), false, false, rested), PreviewStep::Start);
+    }
+
+    #[test]
+    fn the_window_is_16_by_9_beside_the_list_and_the_ground_covers_the_rest() {
+        assert!(VIDEO.x >= MARGIN_X + LIST_W && VIDEO.x + VIDEO.w <= SCR_W - MARGIN_X + 0.5);
+        assert!((VIDEO.w / VIDEO.h - 16.0 / 9.0).abs() < 0.01, "{VIDEO:?}");
+        let area: f32 = around(VIDEO).map(|r| r.w * r.h).sum();
+        assert!((area + VIDEO.w * VIDEO.h - SCR_W * SCR_H).abs() < 1.0, "the bands and the hole tile the screen");
+        for band in around(VIDEO) {
+            assert!(band.intersect(VIDEO).w <= 0.0 || band.intersect(VIDEO).h <= 0.0, "{band:?} covers the window");
         }
     }
 

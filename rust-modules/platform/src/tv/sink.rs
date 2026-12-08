@@ -100,7 +100,10 @@ pub trait VideoSink: Sync {
     unsafe fn plane_bind(&self, mt: &MainThread, media_id: *const c_char);
     unsafe fn plane_send_video_data(&self, mt: &MainThread, source_info: *const c_char) -> c_int;
     unsafe fn plane_send_atmos(&self, mt: &MainThread, media_id: *const c_char) -> c_int;
-    unsafe fn plane_start(&self, mt: &MainThread, x: c_long, y: c_long, w: c_long, h: c_long);
+    /// Show the plane at `x,y,w,h` on the 1920x1080 canvas and start it. `full` is ACB's
+    /// `fullScreen` flag: false is a window, the Live TV preview beside the channel list.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn plane_start(&self, mt: &MainThread, x: c_long, y: c_long, w: c_long, h: c_long, full: bool);
     unsafe fn plane_unload(&self, mt: &MainThread);
     unsafe fn plane_pause(&self, mt: &MainThread);
     unsafe fn plane_resume(&self, mt: &MainThread);
@@ -143,7 +146,7 @@ macro_rules! refuse_every_verb {
             unsafe fn plane_bind(&self, _mt: &MainThread, _media_id: *const c_char) {}
             unsafe fn plane_send_video_data(&self, _mt: &MainThread, _source_info: *const c_char) -> c_int { -1 }
             unsafe fn plane_send_atmos(&self, _mt: &MainThread, _media_id: *const c_char) -> c_int { 0 }
-            unsafe fn plane_start(&self, _mt: &MainThread, _x: c_long, _y: c_long, _w: c_long, _h: c_long) {}
+            unsafe fn plane_start(&self, _mt: &MainThread, _x: c_long, _y: c_long, _w: c_long, _h: c_long, _full: bool) {}
             unsafe fn plane_unload(&self, _mt: &MainThread) {}
             unsafe fn plane_pause(&self, _mt: &MainThread) {}
             unsafe fn plane_resume(&self, _mt: &MainThread) {}

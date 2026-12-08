@@ -607,6 +607,34 @@ pub(crate) fn content_requests(app: &mut App, fr: &Frame) {
                     &vcodec,
                     &acodec,
                     &title,
+                    crate::metadata::TRAILER_CONTEXT,
+                );
+                if ok {
+                    PREVIEW_HOST.with(|h| h.set(Some(instance)));
+                } else {
+                    crate::player::preview::note_admission_refused();
+                }
+            }
+            ContentReq::LivePreview { channel, window } => {
+                let sid = crate::route::item_sid(channel.sid);
+                if channel.part.is_empty()
+                    || !matches!(
+                        crate::player::preview::request_live_start(sid, &channel.rk, fr.now, window),
+                        crate::player::preview::Start::Accepted
+                    )
+                {
+                    continue;
+                }
+                let ok = crate::route::request_preview(
+                    &mut app.player.session,
+                    app.bridge.metadata_mut(),
+                    sid,
+                    &channel.rk,
+                    &channel.part,
+                    &channel.vcodec,
+                    &channel.acodec,
+                    &channel.title,
+                    &super::playback::movie_ctx(&channel),
                 );
                 if ok {
                     PREVIEW_HOST.with(|h| h.set(Some(instance)));

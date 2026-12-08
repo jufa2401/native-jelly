@@ -5056,6 +5056,7 @@ pub(crate) fn scrobble_stop(
     presented: bool,
 ) {
     if preview_request(ps) {
+        release_preview(ps);
         return;
     }
     let (logical_session, pq, pqi) = (sess(ps), pq_id(ps), pq_item_id(ps));
@@ -6464,7 +6465,9 @@ pub(crate) fn request_play_with(
 }
 
 /// Same resolve door as [`request_play`], flagged as a preview. Does not push a route. Resume is
-/// zero. The caller keeps the detail page mounted.
+/// zero. The caller keeps its page mounted. `ctx` is the trailer's context for a hero preview and
+/// the channel's for a Live TV one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_preview(
     ps: &mut PlaybackSession,
     meta: &mut crate::stores::metadata::MetadataStore,
@@ -6474,6 +6477,7 @@ pub(crate) fn request_preview(
     vcodec: &str,
     acodec: &str,
     title: &str,
+    ctx: &str,
 ) -> bool {
     request_play_inner(
         ps,
@@ -6485,7 +6489,7 @@ pub(crate) fn request_preview(
             vcodec: vcodec.to_owned(),
             acodec: acodec.to_owned(),
             title: title.to_owned(),
-            ctx: crate::metadata::TRAILER_CONTEXT.to_owned(),
+            ctx: ctx.to_owned(),
             preview: true,
             tracks: None,
         },
@@ -6494,6 +6498,36 @@ pub(crate) fn request_preview(
         None,
         false,
     )
+}
+
+/// **A preview's stop writes nothing to the account, but a Live TV preview still holds the server.**
+/// Its channel was opened for it (`AutoOpenLiveStream`), and an iptv channel plays through a
+/// conversion: both are this client's to end, or the tuner and the encoder outlive the preview.
+/// `transcode_stop` ends exactly those two and reports nothing ([`crate::jf`]'s doc on it). A
+/// trailer preview is a direct play that opened nothing, so nothing is sent for one.
+fn release_preview(ps: &mut PlaybackSession) {
+    let encoder = if is_live(ps) { take_active_encoder() } else { String::new() };
+    ps.tsession.clear();
+    let identities = preview_release_identities(is_live(ps), &sess(ps), &encoder);
+    if !identities.is_empty() {
+        crate::player::log("preview: releasing the live channel's tuner and conversion");
+        retire_plan_resources(super::plan::AbandonedPlanResources { sid: cur_sid(ps), identities });
+    }
+}
+
+/// The server identities a preview's stop ends: none for a trailer; a live channel's playback
+/// session, under which its tuner and any conversion are filed, and the encoder's own when it differs.
+fn preview_release_identities(live: bool, session: &str, encoder: &str) -> Vec<String> {
+    if !live {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2);
+    for id in [session, encoder] {
+        if !id.is_empty() && !out.iter().any(|o| o == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
 }
 
 /// Common async request transaction. A retry waits for the real stop's PMS work on THIS worker
