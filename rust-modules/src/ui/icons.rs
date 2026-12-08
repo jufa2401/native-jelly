@@ -237,6 +237,8 @@ pub enum Icon {
     Plus,
     /// An open padlock — a server reached without encryption (`screens::jf_login`).
     LockOpen,
+    /// A five-point star — a favourite Live TV channel (`screens::livetv`).
+    Star,
 }
 
 /// **Where a mark's INK sits inside its 24-unit viewBox**, as `(left, right)` fractions — and
@@ -329,6 +331,7 @@ fn src(id: Icon) -> &'static str {
         Icon::Phone => include_str!("../../../assets/icons/phone.svg"),
         Icon::Plus => include_str!("../../../assets/icons/plus.svg"),
         Icon::LockOpen => include_str!("../../../assets/icons/lock-open.svg"),
+        Icon::Star => include_str!("../../../assets/icons/star.svg"),
     }
 }
 

@@ -103,5 +103,8 @@
   "jellyfin.livetv.guide": "Тэлегід",
   "jellyfin.livetv.on_now": "Зараз у эфіры",
   "jellyfin.livetv.later": "Далей",
-  "jellyfin.livetv.no_channel": "Няма канала {number}"
+  "jellyfin.livetv.no_channel": "Няма канала {number}",
+  "jellyfin.livetv.favourites": "Абранае",
+  "jellyfin.livetv.hold_to_add": "Утрымлівайце OK, каб дадаць у абранае",
+  "jellyfin.livetv.hold_to_remove": "Утрымлівайце OK, каб прыбраць з абранага"
 }

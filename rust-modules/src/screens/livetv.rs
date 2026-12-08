@@ -53,7 +53,7 @@ use nj_machine::present::{PresentEvent, Provenance};
 use nj_platform::i18n::msg;
 
 pub(crate) const NAME: &str = "livetv";
-pub(crate) const SHAPE: &str = "LiveTv{sid:u32,busy:bool,failed:bool,age:?u32,guide:bool,read:i64,offset:i64,channels:[{id:str,name:str,number:str,thumb:str,programmes:[{name:str,start:i64,end:i64}]}],scroll:f32,velocity:f32,pan:f32,pan_velocity:f32,list_scroll:f32,list_velocity:f32,typed:str,jump:Option<u32>}";
+pub(crate) const SHAPE: &str = "LiveTv{sid:u32,busy:bool,failed:bool,age:?u32,guide:bool,read:i64,offset:i64,channels:[{id:str,name:str,number:str,favourite:bool,thumb:str,programmes:[{name:str,start:i64,end:i64}]}],favourites:bool,scroll:f32,velocity:f32,pan:f32,pan_velocity:f32,list_scroll:f32,list_velocity:f32,typed:str,jump:Option<u32>}";
 
 /// How old the guide may grow before it is read again.
 pub(crate) const REFRESH_MS: u32 = 5 * 60 * 1000;
@@ -65,6 +65,8 @@ const RETRY: u32 = 12;
 /// The toolbar's two view switches.
 const SHOW_CHANNELS: u32 = 13;
 const SHOW_GUIDE: u32 = 14;
+/// The toolbar's filter to the favourite channels, offered once there is one.
+const SHOW_FAVOURITES: u32 = 15;
 /// A guide cell's element is `FIRST + (channel << SLOT_BITS | slot)`: the slot is the minute its
 /// programme starts (Unix minutes, wrapped to [`SLOT_SPAN`] — unique across a guide far shorter
 /// than the two years that takes to wrap), or [`WHOLE`] for a channel with no programmes. A channel
@@ -105,6 +107,11 @@ const CELL_PAD: f32 = space::SM;
 const CELL_RADIUS: f32 = 10.0;
 /// A half-hour mark's label box on the axis.
 const MARK_W: f32 = 160.0;
+
+/// A favourite channel's star, in the list and the guide's channel column.
+const STAR: f32 = 28.0;
+/// Where the detail panel's content stops: the favourite hint sits under it.
+const PANEL_BOTTOM: f32 = SCR_H - MARGIN_Y - 48.0;
 
 const MINUTE_MS: i64 = 60_000;
 const HALF_HOUR_MS: i64 = 30 * MINUTE_MS;
@@ -150,11 +157,13 @@ enum Show {
     Guide,
 }
 
-/// One channel as the tab holds it: the catalog row its logo draws and its play starts from, and
-/// the guide's programmes.
+/// One channel as the tab holds it: the catalog row its logo draws and its play starts from, the
+/// guide's programmes, and where it stands in the whole lineup.
+#[derive(Clone)]
 struct Row {
     movie: PmsMovie,
     channel: Channel,
+    at: usize,
 }
 
 /// A cell of the guide: a channel, and one of its programmes or, with none left, the channel.
@@ -167,7 +176,14 @@ struct Cell {
 pub(crate) struct LiveTvScreen {
     entry: EntryId,
     sid: ServerId,
+    /// Every channel, in the server's order.
+    lineup: Vec<Row>,
+    /// The channels on show: the lineup, or its favourites while [`Self::favourites_only`]. Each
+    /// view keys its elements by a channel's index here.
     rows: Vec<Row>,
+    favourites_only: bool,
+    /// Favourite marks sent to the server, answered `(channel id, on, taken)`.
+    marks: (mpsc::Sender<(String, bool, bool)>, Receiver<(String, bool, bool)>),
     receipt: Option<Receiver<Result<Guide, Error>>>,
     failed: bool,
     /// The tick the guide landed on; `None` before the first answer.
@@ -338,7 +354,8 @@ fn around(hole: Rect) -> impl Iterator<Item = Rect> {
 
 impl LiveTvScreen {
     pub(crate) fn new(entry: EntryId, sid: ServerId) -> Self {
-        Self { entry, sid, rows: Vec::new(), receipt: None, failed: false, landed: None, answered: 0, read_unix_s: 0,
+        Self { entry, sid, lineup: Vec::new(), rows: Vec::new(), favourites_only: false, marks: mpsc::channel(),
+            receipt: None, failed: false, landed: None, answered: 0, read_unix_s: 0,
             offset_s: 0, now: 0, ground: RouteGround::new(), ground_ready: false,
             view: Show::Channels, scroll: crate::ui::Spring::at(0.0), pan: crate::ui::Spring::at(0.0),
             list_scroll: crate::ui::Spring::at(0.0), rest: Rest::default(), previewing: None, hole: false,
@@ -404,17 +421,30 @@ impl LiveTvScreen {
     /// A key for number entry, while the channels have focus: digits type a channel number, which
     /// selects that channel once taken; OK takes it now and BACK drops it. Any other key lets the
     /// typing go. `true` when the key was number entry's.
+    /// Number entry took the lineup's channel `at`: select it.
+    fn take(&mut self, step: channel_entry::Step) {
+        if let channel_entry::Step::Take(at) = step { self.jump = self.reach(at); }
+    }
+
     fn number_key(&mut self, key: Key, sym: u32, edge: Edge, focus: &FocusRead<u32>) -> bool {
         if !self.typing.open() && self.focused_channel(focus).is_none() { return false; }
         if edge == Edge::Down { self.jump = None; }
-        let take = |step| match step { channel_entry::Step::Take(at) => Some(at), _ => None };
         if let Some(d) = channel_entry::digit(sym) {
-            if edge == Edge::Down { self.jump = take(self.typing.press(d, self.now, numbers(&self.rows))); }
+            if edge == Edge::Down {
+                let step = self.typing.press(d, self.now, numbers(&self.lineup));
+                self.take(step);
+            }
             return true;
         }
         if !self.typing.open() { return false; }
         match key {
-            Key::Ok => { if edge == Edge::Down { self.jump = take(self.typing.ok(numbers(&self.rows))); } true }
+            Key::Ok => {
+                if edge == Edge::Down {
+                    let step = self.typing.ok(numbers(&self.lineup));
+                    self.take(step);
+                }
+                true
+            }
             Key::Back => { if edge == Edge::Down { self.typing.cancel(); } true }
             _ => { self.typing.cancel(); false }
         }
@@ -501,13 +531,17 @@ impl LiveTvScreen {
 
     /// The toolbar: the two view switches over channels, or Retry while there are none to show.
     fn tools(&self) -> &'static [u32] {
-        if self.has_retry() { &[RETRY] } else if self.rows.is_empty() { &[] } else { &[SHOW_CHANNELS, SHOW_GUIDE] }
+        if self.has_retry() { &[RETRY] } else if self.rows.is_empty() { &[] }
+        else if self.favourites_only || self.lineup.iter().any(|row| row.channel.favourite) {
+            &[SHOW_CHANNELS, SHOW_GUIDE, SHOW_FAVOURITES]
+        } else { &[SHOW_CHANNELS, SHOW_GUIDE] }
     }
 
     fn tool_label(elem: u32) -> &'static std::ffi::CStr {
         match elem {
             SHOW_CHANNELS => msg::jellyfin_livetv_channels_c(),
             SHOW_GUIDE => msg::jellyfin_livetv_guide_c(),
+            SHOW_FAVOURITES => msg::jellyfin_livetv_favourites_c(),
             _ => msg::settings_retry_c(),
         }
     }
@@ -515,6 +549,7 @@ impl LiveTvScreen {
     /// The switch for the view on show carries a check.
     fn tool_checked(&self, elem: u32) -> bool {
         matches!((elem, self.view), (SHOW_CHANNELS, Show::Channels) | (SHOW_GUIDE, Show::Guide))
+            || (elem == SHOW_FAVOURITES && self.favourites_only)
     }
 
     /// The toolbar's controls stand right-aligned on the heading's line, in order.
@@ -540,6 +575,70 @@ impl LiveTvScreen {
     /// The group showing the channels in the current view.
     fn content(&self) -> Option<GroupId> {
         (!self.rows.is_empty()).then_some(match self.view { Show::Channels => LIST, Show::Guide => GUIDE })
+    }
+
+    /// Rebuild the channels on show from the lineup. The favourites filter lets go once no
+    /// favourite is left to show.
+    fn show(&mut self) {
+        if !self.lineup.iter().any(|row| row.channel.favourite) { self.favourites_only = false; }
+        let only = self.favourites_only;
+        self.rows = self.lineup.iter().filter(|row| !only || row.channel.favourite).cloned().collect();
+    }
+
+    /// Show only the favourites (`on`) or every channel, each view starting on its first.
+    fn filter<H: AppLike>(&mut self, on: bool, fx: &mut Effects<'_, H>) {
+        self.favourites_only = on;
+        self.show();
+        self.scroll = crate::ui::Spring::at(0.0);
+        self.pan = crate::ui::Spring::at(0.0);
+        self.list_scroll = crate::ui::Spring::at(0.0);
+        if !self.rows.is_empty() {
+            fx.remember(LIST, Self::row_elem(0));
+            let cell = self.landing(0, self.age_ms());
+            let (scroll, pan) = self.targets(Some(cell));
+            self.scroll = crate::ui::Spring::at(scroll);
+            self.pan = crate::ui::Spring::at(pan);
+            fx.remember(GUIDE, self.elem(cell));
+        }
+        fx.invalidate(Provenance::Input);
+    }
+
+    /// Mark the lineup's channel `at` a favourite (`on`) or not, on show at once; the server is
+    /// told by the caller, and a refusal puts the mark back ([`Self::poll_marks`]).
+    fn set_mark(&mut self, at: usize, on: bool) {
+        let Some(row) = self.lineup.get_mut(at) else { return };
+        row.channel.favourite = on;
+        self.show();
+    }
+
+    /// Holding OK on a channel marks it a favourite, or unmarks one.
+    fn toggle_favourite<H: AppLike>(&mut self, channel: usize, fx: &mut Effects<'_, H>) {
+        let Some(row) = self.rows.get(channel) else { return };
+        let (at, on, id) = (row.at, !row.channel.favourite, row.channel.item.id.clone());
+        self.set_mark(at, on);
+        fx.push(Fx::App(AppFx::LiveFavourite { sid: self.sid, channel: id, on, reply: self.marks.0.clone() }));
+        fx.invalidate(Provenance::Input);
+    }
+
+    /// The server's answers to the marks sent: a refused one is put back.
+    fn poll_marks<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        while let Ok((id, on, taken)) = self.marks.1.try_recv() {
+            if taken { continue; }
+            if let Some(at) = self.lineup.iter().position(|row| row.channel.item.id == id) {
+                self.set_mark(at, !on);
+                fx.invalidate(Provenance::Input);
+            }
+        }
+    }
+
+    /// Where the lineup's channel `at` is on show, showing every channel when the favourites
+    /// filter hides it (a number typed reaches any channel).
+    fn reach(&mut self, at: usize) -> Option<usize> {
+        if self.favourites_only && !self.rows.iter().any(|row| row.at == at) {
+            self.favourites_only = false;
+            self.show();
+        }
+        self.rows.iter().position(|row| row.at == at)
     }
 
     /// Show `view`, handing it the channel selected in the one it replaces so it seats there.
@@ -586,10 +685,12 @@ impl LiveTvScreen {
                 self.landed = Some(self.now);
                 self.read_unix_s = guide.read_unix_s;
                 self.offset_s = crate::ui::fmt::local_offset_s(guide.read_unix_s);
-                self.rows = guide.channels.into_iter().take(MAX_CHANNELS).map(|channel| Row {
+                self.lineup = guide.channels.into_iter().take(MAX_CHANNELS).enumerate().map(|(at, channel)| Row {
                     movie: crate::catalog_fetch::jf_row::row(&channel.item, self.sid, 0),
                     channel,
+                    at,
                 }).collect();
+                self.show();
             }
             // A failed refresh keeps the guide it already had (still aged from its own read), and
             // is tried again a refresh later ([`Self::answered`]).
@@ -732,6 +833,7 @@ impl LiveTvScreen {
             RETRY => return self.request(fx),
             SHOW_CHANNELS => return self.switch(Show::Channels, focus, fx),
             SHOW_GUIDE => return self.switch(Show::Guide, focus, fx),
+            SHOW_FAVOURITES => return self.filter(!self.favourites_only, fx),
             _ => {}
         }
         let channel = match self.view {
@@ -751,13 +853,18 @@ impl LiveTvScreen {
         let y = self.row_y(channel, self.scroll.pos);
         let logo = Rect::new(MARGIN_X, y, LOGO_W, ROW_H);
         card_row::draw_tile(p, Art::Poster(Some(tile_facts::of(&row.movie))), logo, 1.0, &STYLE, None);
-        let name = measure.fit_line(&row.movie.title, NAME_W, size::LABEL, true);
+        let name_w = if row.channel.favourite { NAME_W - STAR - space::XS } else { NAME_W };
+        let name = measure.fit_line(&row.movie.title, name_w, size::LABEL, true);
         let label = Label::new(name.as_ptr(), size::LABEL, theme::TEXT_PRIMARY).bold().h(HAlign::Left);
+        let half = ROW_H / 2.0;
+        if row.channel.favourite {
+            let top = if row.channel.number.is_empty() { y + (ROW_H - STAR) / 2.0 } else { y + space::XS + (half - space::XS - STAR) / 2.0 };
+            crate::ui::icons::draw(p, Icon::Star, Rect::new(NAME_X + NAME_W - STAR, top, STAR, STAR), theme::TEXT_SECONDARY);
+        }
         if row.channel.number.is_empty() {
-            label.draw(p, Rect::new(NAME_X, y, NAME_W, ROW_H));
+            label.draw(p, Rect::new(NAME_X, y, name_w, ROW_H));
         } else {
-            let half = ROW_H / 2.0;
-            label.draw(p, Rect::new(NAME_X, y + space::XS, NAME_W, half - space::XS));
+            label.draw(p, Rect::new(NAME_X, y + space::XS, name_w, half - space::XS));
             let number = measure.fit_line(&row.channel.number, NAME_W, size::CAPTION, false);
             Label::new(number.as_ptr(), size::CAPTION, theme::TEXT_SECONDARY).h(HAlign::Left)
                 .draw(p, Rect::new(NAME_X, y + half, NAME_W, half - space::XS));
@@ -792,7 +899,12 @@ impl LiveTvScreen {
                 .draw(p, Rect::new(x, y + space::XS, LIST_TEXT_W / 4.0, line_h));
             x += w + space::SM;
         }
-        let name_w = LIST_TEXT_X + LIST_TEXT_W - x;
+        let mut name_w = LIST_TEXT_X + LIST_TEXT_W - x;
+        if row.channel.favourite {
+            name_w -= STAR + space::SM;
+            let star = Rect::new(LIST_TEXT_X + LIST_TEXT_W - STAR, y + space::XS + (line_h - STAR) / 2.0, STAR, STAR);
+            crate::ui::icons::draw(p, Icon::Star, star, sub);
+        }
         let name = measure.fit_line(&row.movie.title, name_w, size::LABEL, true);
         Label::new(name.as_ptr(), size::LABEL, ink).bold().h(HAlign::Left)
             .draw(p, Rect::new(x, y + space::XS, name_w, line_h));
@@ -886,13 +998,17 @@ impl LiveTvScreen {
                 }
             }
         }
-        if later.is_empty() || y + 44.0 + 40.0 > SCR_H - MARGIN_Y { return; }
+        let hint = if row.channel.favourite { msg::jellyfin_livetv_hold_to_remove() } else { msg::jellyfin_livetv_hold_to_add() };
+        let text = measure.fit_line(hint, PANEL_W, size::CAPTION, false);
+        Label::new(text.as_ptr(), size::CAPTION, theme::TEXT_TERTIARY).h(HAlign::Left).v(VAlign::CapTop)
+            .draw(p, Rect::new(PANEL_X, PANEL_BOTTOM + space::SM, PANEL_W, 0.0));
+        if later.is_empty() || y + 44.0 + 40.0 > PANEL_BOTTOM { return; }
         eyebrow(p, y, msg::jellyfin_livetv_later());
         y += 44.0;
         let time_w = later.iter().map(|pr| measure.width_str(&self.clock(pr.start_ms), size::BODY, false))
             .fold(0.0, f32::max);
         for pr in later {
-            if y + 40.0 > SCR_H - MARGIN_Y { break; }
+            if y + 40.0 > PANEL_BOTTOM { break; }
             let at = measure.fit_line(&self.clock(pr.start_ms), time_w, size::BODY, false);
             Label::new(at.as_ptr(), size::BODY, theme::TEXT_SECONDARY).h(HAlign::Left).v(VAlign::CapTop)
                 .draw(p, Rect::new(PANEL_X, y, time_w, 0.0));
@@ -1078,7 +1194,9 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
                 self.preview_tick(t.dt(), &cx.focus, fx);
                 if self.jump.is_some_and(|at| self.focused_channel(&cx.focus) == Some(at)) { self.jump = None; }
                 let open = self.typing.open();
-                if let channel_entry::Step::Take(at) = self.typing.tick(t.ms, numbers(&self.rows)) { self.jump = Some(at); }
+                let step = self.typing.tick(t.ms, numbers(&self.lineup));
+                self.take(step);
+                self.poll_marks(fx);
                 if open != self.typing.open() { fx.invalidate(Provenance::Input); }
                 if self.picture() != self.hole { fx.invalidate(Provenance::Input); }
                 if (self.scroll.pos - scroll).abs() > 0.25 || self.scroll.vel.abs() > 0.5
@@ -1094,6 +1212,10 @@ impl<H: AppLike> Machine<H> for LiveTvScreen {
                 }
             }
             ScreenEvent::FocusMoved { .. } => fx.invalidate(Provenance::Input),
+            ScreenEvent::PressHold(_) => match self.focused_channel(&cx.focus) {
+                Some(channel) => self.toggle_favourite(channel, fx),
+                None => return Handled::No,
+            },
             ScreenEvent::Input(input) => match &input.kind {
                 InputKind::Key { key, sym, edge, .. } if self.number_key(*key, *sym, *edge, &cx.focus) => {
                     fx.invalidate(Provenance::Input);
@@ -1237,7 +1359,7 @@ impl<H: AppLike> Screen<H> for LiveTvScreen {
         self.ground_ready = f.page_alpha >= 0.995;
         self.draw_page(f);
         if self.typing.open() {
-            let reach = self.typing.best(numbers(&self.rows)).map(|at| self.rows[at].movie.title.as_str());
+            let reach = self.typing.best(numbers(&self.lineup)).map(|at| self.lineup[at].movie.title.as_str());
             channel_entry::draw(f.painter, &self.typing, reach, f.measure);
         }
     }
@@ -1250,15 +1372,16 @@ impl LogicalState for LiveTvScreen {
         c.u32(u32::from(self.sid.raw())).bool(self.receipt.is_some()).bool(self.failed)
             .option(self.landed.map(|at| self.now.wrapping_sub(at)), |c, age| { c.u32(age); })
             .bool(self.view == Show::Guide).u64(self.read_unix_s as u64).u64(self.offset_s as u64)
-            .u32(self.rows.len() as u32);
-        for row in &self.rows {
+            .u32(self.lineup.len() as u32);
+        for row in &self.lineup {
             let ch = &row.channel;
-            c.str(&ch.item.id).str(&row.movie.title).str(&ch.number).str(&row.movie.thumb)
+            c.str(&ch.item.id).str(&row.movie.title).str(&ch.number).bool(ch.favourite).str(&row.movie.thumb)
                 .u32(ch.programmes.len() as u32);
             for p in &ch.programmes { c.str(&p.name).u64(p.start_ms as u64).u64(p.end_ms as u64); }
         }
         c.f32(self.scroll.pos).f32(self.scroll.vel).f32(self.pan.pos).f32(self.pan.vel)
             .f32(self.list_scroll.pos).f32(self.list_scroll.vel);
+        c.bool(self.favourites_only);
         c.str(self.typing.typed()).option(self.jump, |c, at| { c.u32(at as u32); });
     }
     fn probe(&self, out: &mut String) {
@@ -1387,7 +1510,8 @@ mod tests {
         let mut screen = LiveTvScreen::new(EntryId(7), ServerId::UNSET);
         screen.landed = Some(0);
         screen.read_unix_s = read_unix_s;
-        screen.rows = channels.into_iter().map(|channel| Row { movie: PmsMovie::default(), channel }).collect();
+        screen.lineup = channels.into_iter().enumerate().map(|(at, channel)| Row { movie: PmsMovie::default(), channel, at }).collect();
+        screen.show();
         screen
     }
 
@@ -1489,6 +1613,89 @@ mod tests {
         assert!(screen.number_key(Key::Back, 0, Edge::Down, &row), "BACK answers the digits");
         assert!(!screen.typing.open());
         assert!(!screen.number_key(Key::Other, digit('1'), Edge::Down, &on(SHOW_GUIDE)));
+    }
+
+    struct TestHost;
+    impl nj_machine::machine::Host for TestHost {
+        type Arg = crate::ui::fixture::FixtureArg;
+        type Fx = AppFx;
+        type Msg = crate::screens::registry::AppMsg;
+        type Elem = u32;
+        type Views<'a> = ();
+        type Init = crate::ui::fixture::FixtureArg;
+        type Memory = ();
+    }
+
+    /// Runs `f` with an `Effects` for [`TestHost`] and answers the favourite marks it sent.
+    fn marks_sent(f: impl FnOnce(&mut Effects<'_, TestHost>)) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        let mut present = nj_machine::present::Present::new();
+        f(&mut Effects::new(&mut out, nj_machine::machine::MachineId::Session, &mut present));
+        out.into_iter().filter_map(|e| match e.fx {
+            Fx::App(AppFx::LiveFavourite { channel, on, .. }) => Some((channel, on)),
+            _ => None,
+        }).collect()
+    }
+
+    fn named(id: &str, number: &str, favourite: bool) -> Channel {
+        Channel { item: crate::jf::models::BaseItemDto { id: id.into(), ..Default::default() }, number: number.into(),
+            favourite, ..channel() }
+    }
+
+    fn ids(screen: &LiveTvScreen) -> Vec<&str> { screen.rows.iter().map(|r| r.channel.item.id.as_str()).collect() }
+
+    /// The Favourites switch is offered once a channel is a favourite, shows only those, and lets
+    /// go of the filter when the last is unmarked.
+    #[test]
+    fn the_favourites_switch_shows_only_the_favourite_channels() {
+        let mut screen = guide(1_765_092_600, vec![named("a", "1", false), named("b", "2", false)]);
+        assert_eq!(screen.tools(), &[SHOW_CHANNELS, SHOW_GUIDE], "no favourite, no switch");
+        let sent = marks_sent(|fx| screen.toggle_favourite(1, fx));
+        assert_eq!(sent, [("b".to_owned(), true)]);
+        assert_eq!(screen.tools(), &[SHOW_CHANNELS, SHOW_GUIDE, SHOW_FAVOURITES]);
+        marks_sent(|fx| screen.filter(true, fx));
+        assert!(screen.tool_checked(SHOW_FAVOURITES));
+        assert_eq!(ids(&screen), ["b"]);
+        let sent = marks_sent(|fx| screen.toggle_favourite(0, fx));
+        assert_eq!(sent, [("b".to_owned(), false)]);
+        assert!(!screen.favourites_only, "no favourite left to show");
+        assert_eq!(ids(&screen), ["a", "b"]);
+    }
+
+    /// A mark the server refuses is put back.
+    #[test]
+    fn a_refused_mark_is_put_back() {
+        let mut screen = guide(1_765_092_600, vec![named("a", "1", false)]);
+        marks_sent(|fx| screen.toggle_favourite(0, fx));
+        assert!(screen.rows[0].channel.favourite);
+        screen.marks.0.send(("a".into(), true, false)).unwrap();
+        marks_sent(|fx| screen.poll_marks(fx));
+        assert!(!screen.rows[0].channel.favourite && !screen.lineup[0].channel.favourite);
+    }
+
+    /// A number typed under the Favourites filter reaches any channel: one the filter hides shows
+    /// every channel again and selects it.
+    #[test]
+    fn a_number_typed_under_the_filter_reaches_a_hidden_channel() {
+        let mut screen = guide(1_765_092_600, vec![named("a", "1", false), named("b", "2", true)]);
+        marks_sent(|fx| screen.filter(true, fx));
+        assert_eq!(ids(&screen), ["b"]);
+        let row = FocusRead { current: Some(FocusKey { entry: EntryId(7), elem: LiveTvScreen::row_elem(0) }),
+            ..Default::default() };
+        assert!(screen.number_key(Key::Other, '1' as u32, Edge::Down, &row));
+        assert!(!screen.favourites_only);
+        assert_eq!(screen.jump, Some(0));
+        assert_eq!(ids(&screen), ["a", "b"]);
+    }
+
+    /// The star rasterizes at the size the tab draws it, with full ink and a clear border.
+    #[test]
+    fn the_star_rasterizes_clean() {
+        let px = STAR as i32;
+        let rgba = nj_gfx::svg::rasterize(include_str!("../../../assets/icons/star.svg"), px, px).expect("star");
+        let alpha = |x: i32, y: i32| rgba[((y * px + x) * 4 + 3) as usize];
+        assert_eq!((0..px).flat_map(|y| (0..px).map(move |x| alpha(x, y))).max(), Some(255));
+        assert!((0..px).all(|i| alpha(i, 0) == 0 && alpha(0, i) == 0 && alpha(px - 1, i) == 0));
     }
 
     /// Moving between channels lands on what airs at the selection's time, as down a printed guide.

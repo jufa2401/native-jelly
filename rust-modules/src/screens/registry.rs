@@ -53,6 +53,15 @@ pub(crate) enum AppFx {
         sid: crate::catalog::ServerId,
         reply: std::sync::mpsc::Sender<Result<crate::jf::livetv::Guide, crate::jf::livetv::Error>>,
     },
+    /// Mark Live TV channel `channel` (its item id) a favourite of `sid`'s user (`on`), or unmark
+    /// it ([`crate::jf::livetv::set_favourite`]) off the loop; the reply echoes both and whether
+    /// the server took it.
+    LiveFavourite {
+        sid: crate::catalog::ServerId,
+        channel: String,
+        on: bool,
+        reply: std::sync::mpsc::Sender<(String, bool, bool)>,
+    },
     /// A store command, executed as a `Deliver` to the store machine in the same drain.
     Store(StoreId, StoreCmd),
     /// Poll only the store work this visible route owns, after its read-only step returns.
@@ -2340,7 +2349,9 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // The player and the Live TV tab record a channel number being typed; the player also the
 // previous channel, and the tab the channel the number reached.
 // Previous pin: 0x6c023cc81806fc82.
-const SCREEN_SHAPES_PIN: u64 = 0x39e01c6cdad27075;
+// The Live TV tab records each channel's favourite mark and whether it shows only favourites.
+// Previous pin: 0x39e01c6cdad27075.
+const SCREEN_SHAPES_PIN: u64 = 0x36ae7fbdafba5dfd;
 
 #[cfg(test)]
 mod arg_tests {

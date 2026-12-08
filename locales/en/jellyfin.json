@@ -448,5 +448,17 @@
       "number": "str"
     },
     "description": "Live TV: the channel number typed on the remote's number keys matches no channel; {number} is the digits typed, such as 42"
+  },
+  "jellyfin.livetv.favourites": {
+    "value": "Favourites",
+    "description": "Live TV tab: the switch that shows only the channels the user marked as favourites"
+  },
+  "jellyfin.livetv.hold_to_add": {
+    "value": "Hold OK to add to Favourites",
+    "description": "Live TV channel list: hint under the selected channel's details, which is not a favourite; holding the remote's OK button marks it"
+  },
+  "jellyfin.livetv.hold_to_remove": {
+    "value": "Hold OK to remove from Favourites",
+    "description": "Live TV channel list: hint under the selected channel's details, which is a favourite; holding the remote's OK button unmarks it"
   }
 }
