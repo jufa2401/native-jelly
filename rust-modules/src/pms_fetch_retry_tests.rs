@@ -317,3 +317,42 @@ fn a_stale_or_superseded_landing_is_dropped_whole() {
     );
     reset(&mut o.state, &o.adapter);
 }
+
+fn live_build(on_now: bool, live_unanswered: bool) -> SourceBuild {
+    let shelf = |id: &str| Shelf { title: id.into(), hub_id: id.into(), key: String::new(),
+        items: vec![PmsMovie { title: "item".into(), ..Default::default() }], total: 1 };
+    let mut shelves = vec![shelf("home.movies.recent")];
+    if on_now { shelves.insert(0, shelf(crate::jf::LIVE_SHELF)); }
+    SourceBuild { shelves, live_unanswered, ..Default::default() }
+}
+
+fn hub_ids(s: &Src) -> Vec<String> {
+    s.last.as_ref().map(|b| b.shelves.iter().map(|h| h.hub_id.clone()).collect()).unwrap_or_default()
+}
+
+/// Seen on the TV: a Home refresh whose `/LiveTv/Channels` side request failed landed without the
+/// On Now shelf, the tab bar withdrew the Live TV pill while that very tab was open, and focus fell
+/// to the account chip. A failed channel request says nothing about the server: keep the shelf.
+#[test]
+fn a_refresh_whose_channel_request_failed_keeps_the_on_now_shelf() {
+    let mut s = Src::new(sid(0), String::new());
+    landed_ok(&mut s, live_build(true, false));
+    landed_ok(&mut s, live_build(false, true));
+    assert_eq!(hub_ids(&s), [crate::jf::LIVE_SHELF, "home.movies.recent"]);
+    assert!(!s.last.as_ref().unwrap().live_unanswered, "the kept shelf is the build's own now");
+}
+
+#[test]
+fn a_server_that_answers_with_no_channels_drops_the_on_now_shelf() {
+    let mut s = Src::new(sid(0), String::new());
+    landed_ok(&mut s, live_build(true, false));
+    landed_ok(&mut s, live_build(false, false));
+    assert_eq!(hub_ids(&s), ["home.movies.recent"]);
+}
+
+#[test]
+fn a_failed_channel_request_with_nothing_to_keep_shows_no_shelf() {
+    let mut s = Src::new(sid(0), String::new());
+    landed_ok(&mut s, live_build(false, true));
+    assert_eq!(hub_ids(&s), ["home.movies.recent"]);
+}
