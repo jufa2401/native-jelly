@@ -1257,7 +1257,12 @@ impl Jf<'_> {
                 .s("ImageTypeLimit", "1").s("EnableImageTypes", "Primary").build());
             let channels = r.map(|r| r.items).unwrap_or_default();
             if let Some(at) = channels.iter().position(|c| ids::normalize(&c.id) == guid) {
-                rows = channel_queue(&channels, at).into_iter().map(convert::channel).collect();
+                let numbered: Vec<_> = channels.iter().zip(convert::lineup_numbers(&channels)).collect();
+                rows = channel_queue(&numbered, at).into_iter().map(|(it, number)| {
+                    let mut m = convert::channel(it);
+                    m.channel_number = number.clone();
+                    m
+                }).collect();
             }
         } else if continuous && it.kind == "Episode" {
             if let Some(series) = it.series_id.as_deref().map(ids::normalize).filter(|s| !s.is_empty()) {

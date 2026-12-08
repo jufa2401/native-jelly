@@ -32,7 +32,7 @@ pub(crate) struct Channel {
     /// The channel item itself, as the server sent it: the catalog row a tile draws and a play
     /// starts from is built from it (`catalog_fetch::jf_row::row`).
     pub item: BaseItemDto,
-    /// As the tuner numbers it (`"7"`, `"7.1"`); empty when it has none.
+    /// As the tuner numbers it (`"7"`, `"7.1"`), else as [`super::convert::lineup_numbers`] does.
     pub number: String,
     /// In start order and never overlapping, from the one on air when the guide was read (if
     /// any); none has ended by then.
@@ -119,7 +119,8 @@ fn assemble(channels: Vec<BaseItemDto>, upcoming: &[BaseItemDto], now_s: i64) ->
             end_ms: (end - now_s) * 1000,
         })
     };
-    channels.into_iter().map(|mut item| {
+    let numbers = super::convert::lineup_numbers(&channels);
+    channels.into_iter().zip(numbers).map(|(mut item, number)| {
         let mut all: Vec<Programme> = item.current_program.take().and_then(|p| programme(&p)).into_iter()
             .chain(upcoming.iter().filter(|p| p.channel_id.as_deref() == Some(item.id.as_str()))
                 .filter_map(programme))
@@ -130,7 +131,7 @@ fn assemble(channels: Vec<BaseItemDto>, upcoming: &[BaseItemDto], now_s: i64) ->
         for p in all {
             if programmes.last().is_none_or(|last| p.start_ms >= last.end_ms) { programmes.push(p); }
         }
-        Channel { number: item.number.clone().unwrap_or_default(), item, programmes }
+        Channel { number, item, programmes }
     }).collect()
 }
 
