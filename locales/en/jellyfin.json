@@ -425,5 +425,21 @@
       "minutes": "i64"
     },
     "description": "Live TV guide: the selected programme has not started yet; minutes until it does"
+  },
+  "jellyfin.livetv.channels": {
+    "value": "Channels",
+    "description": "Live TV tab: the control that shows the list of channels, each with what is on now"
+  },
+  "jellyfin.livetv.guide": {
+    "value": "Guide",
+    "description": "Live TV tab: the control that shows the programme guide, every channel's programmes along a time axis"
+  },
+  "jellyfin.livetv.on_now": {
+    "value": "On now",
+    "description": "Live TV channel list: heading over the programme the selected channel is airing"
+  },
+  "jellyfin.livetv.later": {
+    "value": "Later",
+    "description": "Live TV channel list: heading over the selected channel's programmes after the one on now"
   }
 }

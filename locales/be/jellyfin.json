@@ -98,5 +98,9 @@
   "jellyfin.livetv.none": "На гэтым серверы няма каналаў тэлебачання.",
   "jellyfin.livetv.failed": "Jellyfin не ўдалося загрузіць тэлепраграму.",
   "jellyfin.livetv.nothing_on": "Няма звестак пра перадачу",
-  "jellyfin.livetv.starts_in": "Пачнецца праз {minutes} хв"
+  "jellyfin.livetv.starts_in": "Пачнецца праз {minutes} хв",
+  "jellyfin.livetv.channels": "Каналы",
+  "jellyfin.livetv.guide": "Тэлегід",
+  "jellyfin.livetv.on_now": "Зараз у эфіры",
+  "jellyfin.livetv.later": "Далей"
 }

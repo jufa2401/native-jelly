@@ -1291,6 +1291,25 @@ pub(crate) fn progress_bar(p: Painter, card: Rect, rad: f32, h: f32, frac: f32) 
     p.clip_clear();
 }
 
+/// A free-standing METER: a capsule `rect` filled `frac` of the way from its left end — how much of
+/// a Live TV programme has aired. Unlike [`progress_bar`] it stands on its own rather than along a
+/// card's bottom edge, so it draws no clip (a caller's clip survives it). Fill and track are split at
+/// the fraction, as there, so the two translucent fills never share a pixel; the split is a whole
+/// pixel, and each half keeps the capsule's round outer end.
+pub(crate) fn meter(p: Painter, rect: Rect, frac: f32, fill: [f32; 4], track: [f32; 4]) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let rad = rect.h / 2.0;
+    let split = (rect.x + rect.w * frac.clamp(0.0, 1.0)).round().clamp(rect.x, rect.x + rect.w);
+    if split > rect.x {
+        p.rrect(Rect::new(rect.x, rect.y, split - rect.x, rect.h), rad, rad, fill);
+    }
+    if split < rect.x + rect.w {
+        p.rrect(Rect::new(split, rect.y, rect.x + rect.w - split, rect.h), rad, rad, track);
+    }
+}
+
 /// The corner radius of the Person bio and Collection summary `ui::text_lift` blocks.
 pub(crate) const TEXT_BLOCK_HL_RAD: f32 = 18.0;
 

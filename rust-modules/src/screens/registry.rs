@@ -2327,7 +2327,10 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // The Live TV tab becomes a timeline guide: each channel records its programmes, the guide's read
 // moment and the TV's UTC offset, and the window's pan.
 // Previous pin: 0x8b4a7f39e3e54d31.
-const SCREEN_SHAPES_PIN: u64 = 0xb9871b1eb6c8da41;
+// The Live TV tab opens on a channel list beside the timeline guide: it records which view shows,
+// and the list's scroll.
+// Previous pin: 0xb9871b1eb6c8da41.
+const SCREEN_SHAPES_PIN: u64 = 0x6c023cc81806fc82;
 
 #[cfg(test)]
 mod arg_tests {

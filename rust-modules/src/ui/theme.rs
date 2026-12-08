@@ -602,6 +602,15 @@ pub const GUIDE_CELL: [f32; 4] = with_a(WHITE, 0.07);
 pub const GUIDE_CELL_AIRING: [f32; 4] = with_a(WHITE, 0.14);
 /// The Live TV guide's "now" rule across the schedule.
 pub const GUIDE_NOW_LINE: [f32; 4] = ACCENT;
+/// How much of the programme on air has gone, on a Live TV channel row and in its panel: the elapsed
+/// share of a [`crate::ui::widgets::meter`], over [`GUIDE_PROGRESS_TRACK`].
+pub const GUIDE_PROGRESS: [f32; 4] = TEXT_PRIMARY;
+/// The rest of that programme: the meter's track, at the resume bar's track weight.
+pub const GUIDE_PROGRESS_TRACK: [f32; 4] = with_a(WHITE, 0.22);
+/// [`GUIDE_PROGRESS`] on the focused (accent) channel row.
+pub const GUIDE_PROGRESS_ON_ACCENT: [f32; 4] = INK_ON_ACCENT;
+/// [`GUIDE_PROGRESS_TRACK`] on the focused (accent) channel row.
+pub const GUIDE_PROGRESS_TRACK_ON_ACCENT: [f32; 4] = with_a(INK_ON_ACCENT, 0.22);
 /// Loading-skeleton gradient — top. The same `COOL_850` stop as [`CARD_PLACEHOLDER`]: a card whose
 /// artwork is on the way and one with none to load are the same object at rest. Both lean BLUE,
 /// away from the neutral panel greys, so a missing poster never reads as a panel.
