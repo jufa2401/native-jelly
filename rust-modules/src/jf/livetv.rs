@@ -32,8 +32,10 @@ pub(crate) struct Channel {
     /// The channel item itself, as the server sent it: the catalog row a tile draws and a play
     /// starts from is built from it (`catalog_fetch::jf_row::row`).
     pub item: BaseItemDto,
-    /// As the tuner numbers it (`"7"`, `"7.1"`); empty when it has none.
+    /// As the tuner numbers it (`"7"`, `"7.1"`), else as [`super::convert::lineup_numbers`] does.
     pub number: String,
+    /// Marked a favourite by the signed-in user ([`set_favourite`]).
+    pub favourite: bool,
     /// In start order and never overlapping, from the one on air when the guide was read (if
     /// any); none has ended by then.
     pub programmes: Vec<Programme>,
@@ -89,7 +91,7 @@ pub(crate) fn guide(sid: ServerId) -> Result<Guide, Error> {
         Ok(serde_json::from_slice::<Page>(&body).map_err(|_| Error::Failed)?.items)
     };
     let channels = read(Q::new("/LiveTv/Channels").s("userId", &session.user).b("AddCurrentProgram", true)
-        .s("Fields", "Overview").b("EnableUserData", false).i("ImageTypeLimit", 1)
+        .s("Fields", "Overview").b("EnableUserData", true).i("ImageTypeLimit", 1)
         .s("EnableImageTypes", "Primary").build())?;
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -119,7 +121,8 @@ fn assemble(channels: Vec<BaseItemDto>, upcoming: &[BaseItemDto], now_s: i64) ->
             end_ms: (end - now_s) * 1000,
         })
     };
-    channels.into_iter().map(|mut item| {
+    let numbers = super::convert::lineup_numbers(&channels);
+    channels.into_iter().zip(numbers).map(|(mut item, number)| {
         let mut all: Vec<Programme> = item.current_program.take().and_then(|p| programme(&p)).into_iter()
             .chain(upcoming.iter().filter(|p| p.channel_id.as_deref() == Some(item.id.as_str()))
                 .filter_map(programme))
@@ -130,8 +133,18 @@ fn assemble(channels: Vec<BaseItemDto>, upcoming: &[BaseItemDto], now_s: i64) ->
         for p in all {
             if programmes.last().is_none_or(|last| p.start_ms >= last.end_ms) { programmes.push(p); }
         }
-        Channel { number: item.number.clone().unwrap_or_default(), item, programmes }
+        let favourite = item.user_data.as_ref().is_some_and(|data| data.is_favorite);
+        Channel { number, favourite, item, programmes }
     }).collect()
+}
+
+/// Mark channel `id` a favourite of `sid`'s signed-in user (`on`), or unmark it:
+/// `POST`/`DELETE /UserFavoriteItems/{id}`, the server's own favourites, which every client shares.
+pub(crate) fn set_favourite(sid: ServerId, id: &str, on: bool) -> Result<(), Error> {
+    let session = SignedIn::capture(sid)?;
+    let path = Q::new(format!("/UserFavoriteItems/{}", super::ids::normalize(id))).s("userId", &session.user).build();
+    session.send(if on { Method::Post } else { Method::Delete }, &path, None)?;
+    Ok(())
 }
 
 /// Unix seconds as the UTC timestamp the server's date filters read.

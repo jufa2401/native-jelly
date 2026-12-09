@@ -425,5 +425,40 @@
       "minutes": "i64"
     },
     "description": "Live TV guide: the selected programme has not started yet; minutes until it does"
+  },
+  "jellyfin.livetv.channels": {
+    "value": "Channels",
+    "description": "Live TV tab: the control that shows the list of channels, each with what is on now"
+  },
+  "jellyfin.livetv.guide": {
+    "value": "Guide",
+    "description": "Live TV tab: the control that shows the programme guide, every channel's programmes along a time axis"
+  },
+  "jellyfin.livetv.on_now": {
+    "value": "On now",
+    "description": "Live TV channel list: heading over the programme the selected channel is airing"
+  },
+  "jellyfin.livetv.later": {
+    "value": "Later",
+    "description": "Live TV channel list: heading over the selected channel's programmes after the one on now"
+  },
+  "jellyfin.livetv.no_channel": {
+    "value": "No channel {number}",
+    "args": {
+      "number": "str"
+    },
+    "description": "Live TV: the channel number typed on the remote's number keys matches no channel; {number} is the digits typed, such as 42"
+  },
+  "jellyfin.livetv.favourites": {
+    "value": "Favourites",
+    "description": "Live TV tab: the switch that shows only the channels the user marked as favourites"
+  },
+  "jellyfin.livetv.hold_to_add": {
+    "value": "Hold OK to add to Favourites",
+    "description": "Live TV channel list: hint under the selected channel's details, which is not a favourite; holding the remote's OK button marks it"
+  },
+  "jellyfin.livetv.hold_to_remove": {
+    "value": "Hold OK to remove from Favourites",
+    "description": "Live TV channel list: hint under the selected channel's details, which is a favourite; holding the remote's OK button unmarks it"
   }
 }

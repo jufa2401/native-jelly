@@ -47,16 +47,9 @@ No root is needed. Install the `.ipk` from the
 [dev-manager-desktop](https://github.com/webosbrew/dev-manager-desktop). Step by step, including how
 to check the download: [docs/install-and-verify.md](docs/install-and-verify.md).
 
-**Homebrew Channel:** Native Jelly is waiting for approval in the official catalogue
-([webosbrew/apps-repo#278](https://github.com/webosbrew/apps-repo/pull/278)). Until then, add the
-Native-Webos repository in Homebrew Channel → **Settings** → **Add repository**:
-
-```
-https://native-webos.github.io/webos-apps-repo/api/apps.json
-```
-
-Then find **Native Jelly** in the app list and install it; updates come through the same entry.
-[Step by step](docs/install-and-verify.md#add-the-native-webos-repository).
+**Homebrew Channel:** Native Jelly is in the official catalogue. Open Homebrew Channel, find
+**Native Jelly** in the app list and install it; updates come through the same entry.
+[Step by step](docs/install-and-verify.md#already-have-homebrew-channel).
 
 ## Will it work on my TV?
 

@@ -661,6 +661,11 @@ pub(crate) fn player_requests(
                     tune_channel(ps, pa, pages, bridge, row);
                 }
             }
+            PlayerReq::TuneTo { rk } => {
+                if let Some(row) = crate::route::queued_channel(ps, &rk) {
+                    tune_channel(ps, pa, pages, bridge, row);
+                }
+            }
         }
     }
 }

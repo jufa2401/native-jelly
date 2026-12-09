@@ -177,6 +177,9 @@ fn content_request(request: &crate::screens::registry::ContentReq) -> Result<Val
         ContentReq::PreviewStart { sid, rk, part, vcodec, acodec, title } =>
             json!({"preview_start":{"sid":sid.raw(),"rk":rk,"part":part,
                 "vcodec":vcodec,"acodec":acodec,"title":title}}),
+        ContentReq::LivePreview { channel, window } =>
+            json!({"live_preview":{"sid":channel.sid.raw(),"rk":channel.rk,"part":channel.part,
+                "window":[window.x, window.y, window.w, window.h]}}),
         ContentReq::PreviewStop => json!("preview_stop"),
         ContentReq::PreviewTransport(play) => json!({"preview_transport":play}),
         ContentReq::PreviewSeek(position) => json!({"preview_seek":position}),
@@ -372,6 +375,11 @@ mod tests {
                 json!({"preview_start":{"sid":7,"rk":"1001","part":"/part",
                     "vcodec":"h264","acodec":"aac","title":"s12345678"}})),
             (ContentReq::PreviewStop, json!("preview_stop")),
+            (ContentReq::LivePreview {
+                channel: crate::catalog_fetch::PmsMovie { sid, rk: "ch1".into(), part: "/LiveTv/Channels/ch1".into(),
+                    ..Default::default() },
+                window: crate::player::preview::Window { x: 1, y: 2, w: 3, h: 4 } },
+                json!({"live_preview":{"sid":7,"rk":"ch1","part":"/LiveTv/Channels/ch1","window":[1,2,3,4]}})),
             (ContentReq::PreviewTransport(None), json!({"preview_transport":null})),
             (ContentReq::PreviewTransport(Some(true)), json!({"preview_transport":true})),
             (ContentReq::PreviewTransport(Some(false)), json!({"preview_transport":false})),

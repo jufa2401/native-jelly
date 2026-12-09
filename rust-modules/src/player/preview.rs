@@ -2,6 +2,13 @@
 //! timeline reporter, no scrobble. Watch-state writes are the promise that is kept. `/decision`
 //! still creates Activity, which is a server write and is not a watch-state write.
 //!
+//! **The Live TV channel list's preview window is the same machine** ([`request_live_start`]): the
+//! selected channel plays in a [`Window`] beside the list instead of the whole screen, through
+//! whatever the server answered (an iptv channel is a conversion, which a trailer may never be),
+//! and a channel that fails is remembered as [`Fact::Failed`] rather than arming the breaker. Its
+//! stop still writes nothing to the account, but it ends the tuner and the conversion it opened
+//! (`route::decision::release_preview`).
+//!
 //! **Interaction, once the picture is up and the viewer presses UP.** The detail page stays
 //! mounted and there is no route change — the player route never adopts this engine. ALL of the
 //! page's chrome fades to zero, the action row included, and the page draws a trailer transport
@@ -78,6 +85,19 @@ const CACHE_CAP: usize = 64;
 pub(crate) enum Fact {
     NoExtra,
     RefusedDirect,
+    /// A Live TV channel whose admitted Load failed before a picture: that channel's stream is
+    /// down, which says nothing about the next one (see [`Machine::fail_admitted`]).
+    Failed,
+}
+
+/// Where a preview's picture shows, on the 1920x1080 canvas. A trailer has none and fills the
+/// screen; a Live TV channel plays in the window beside the channel list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Window {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +172,12 @@ pub(crate) struct Machine {
     picture_ms: Option<u32>,
     last_num: u32,
     key: Option<(u32, String)>,
+    /// Where this session's picture shows; `None` is the whole screen. Set by [`start_live`].
+    ///
+    /// [`start_live`]: Self::start_live
+    window: Option<Window>,
+    /// This session previews a Live TV channel ([`start_live`](Self::start_live)).
+    live: bool,
     /// The last `blocked` answer that was logged, so the reason is written once per change.
     told: Option<(u32, String, Option<Start>)>,
 }
@@ -169,6 +195,8 @@ impl Default for Machine {
             picture_ms: None,
             last_num: 0,
             key: None,
+            window: None,
+            live: false,
             told: None,
         }
     }
@@ -206,7 +234,25 @@ impl Machine {
         self.last_num = 0;
         self.started_ms = now_ms;
         self.key = Some((u32::from(sid.raw()), rk.to_owned()));
+        self.window = None;
+        self.live = false;
         Start::Accepted
+    }
+
+    /// [`start`](Self::start) for a Live TV channel, shown in `window`. Not gated on the trailer
+    /// autoplay setting — that setting is about trailers — only on `enabled`, the dev kill switch.
+    pub(crate) fn start_live(&mut self, sid: ServerId, rk: &str, now_ms: u32, enabled: bool, window: Window) -> Start {
+        let start = self.start(sid, rk, now_ms, enabled);
+        if start == Start::Accepted {
+            self.window = Some(window);
+            self.live = true;
+        }
+        start
+    }
+
+    /// The window of the session in flight; `None` when idle or when it fills the screen.
+    pub(crate) fn window(&self) -> Option<Window> {
+        if self.phase == Phase::Idle { None } else { self.window }
     }
 
     /// The standing refusal for `rk`, if any — the one list both [`start`](Self::start) and
@@ -302,8 +348,18 @@ impl Machine {
     /// trailer already proved the opposite — so it must not disable autoplay for every later item
     /// in the session. Either way the cycle already spent stays spent and this session stops: an
     /// admission refusal (never admitted in the first place) must not come through here.
+    ///
+    /// **A live channel never arms it.** An iptv playlist carries dead channels as a matter of
+    /// course, and one of them failing says nothing about the next: the channel is remembered as
+    /// [`Fact::Failed`] instead, so it is not tuned again this process — but only one that never
+    /// showed a picture: a stream that played and then dropped (seen on the TV after 78 s of an
+    /// iptv channel) is a hiccup, and the list tunes it again once the selection rests on it.
     pub(crate) fn fail_admitted(&mut self, num: u32) {
-        if self.admitted && !self.breaker && self.picture_ms.is_none() {
+        if self.live {
+            if let Some((sid, rk)) = self.key.clone().filter(|_| self.picture_ms.is_none()) {
+                self.remember_raw(sid, &rk, Fact::Failed);
+            }
+        } else if self.admitted && !self.breaker && self.picture_ms.is_none() {
             self.breaker = true;
         }
         self.last_num = num;
@@ -530,6 +586,28 @@ fn phase_bound_or_playing(phase: Phase) -> bool {
 /// "occupied" without a live engine a pause/resume could reach.
 pub(crate) fn bound_or_playing() -> bool {
     with_mut(|m| phase_bound_or_playing(m.phase))
+}
+
+/// The live session's window, for the plane's start; `None` fills the screen.
+pub(crate) fn window() -> Option<Window> {
+    with_mut(|m| m.window())
+}
+
+/// [`blocked`] for a Live TV channel: the trailer setting does not apply (see
+/// [`Machine::start_live`]). Not logged: the channel list asks it for the row it rests on.
+pub(crate) fn live_blocked(sid: ServerId, rk: &str) -> bool {
+    let enabled = !nopreview_armed();
+    with_mut(|m| m.block_reason(sid, rk, enabled).is_some())
+}
+
+/// [`request_start`] for a Live TV channel shown in `window`.
+pub(crate) fn request_live_start(sid: ServerId, rk: &str, now_ms: u32, window: Window) -> Start {
+    let (start, phase) = with_mut(|m| (m.start_live(sid, rk, now_ms, !nopreview_armed(), window), m.phase));
+    crate::player::log(&format!(
+        "preview: live start rk={rk} window={},{} {}x{} -> {start:?} phase={phase:?}",
+        window.x, window.y, window.w, window.h
+    ));
+    start
 }
 
 pub(crate) fn request_start(sid: ServerId, rk: &str, now_ms: u32) -> Start {
@@ -1267,5 +1345,59 @@ mod tests {
         assert_eq!(m.start(sid(), "rk", 0, false), Start::Disabled);
         assert_eq!(m.phase(), Phase::Idle);
         assert_eq!(m.cycles(), 0);
+    }
+
+    const PANEL: Window = Window { x: 1144, y: 216, w: 680, h: 382 };
+
+    #[test]
+    fn a_live_channel_previews_in_its_window_and_a_trailer_fills_the_screen() {
+        let mut m = Machine::default();
+        assert_eq!(m.window(), None, "nothing in flight");
+        assert_eq!(m.start_live(sid(), "ch1", 0, true, PANEL), Start::Accepted);
+        assert_eq!(m.window(), Some(PANEL));
+        m.admit();
+        m.bound();
+        assert!(m.picture(10).is_some());
+        assert_eq!(m.window(), Some(PANEL), "the window holds while it plays");
+        m.halted(false);
+        assert_eq!(m.window(), None, "an idle machine places nothing");
+        assert_eq!(m.start(sid(), "trailer", 20, true), Start::Accepted);
+        assert_eq!(m.window(), None, "a trailer fills the screen");
+    }
+
+    #[test]
+    fn a_dead_channel_is_remembered_and_leaves_previews_on() {
+        let mut m = Machine::default();
+        assert_eq!(m.start_live(sid(), "dead", 0, true, PANEL), Start::Accepted);
+        m.admit();
+        m.fail_admitted(601);
+        assert!(!m.breaker_open(), "one dead channel must not stop every later preview");
+        assert_eq!(m.fact(sid(), "dead"), Some(Fact::Failed));
+        assert_eq!(m.start_live(sid(), "dead", 1, true, PANEL), Start::Cached(Fact::Failed));
+        assert_eq!(m.start_live(sid(), "alive", 2, true, PANEL), Start::Accepted);
+    }
+
+    #[test]
+    fn a_channel_that_played_and_then_dropped_is_tuned_again() {
+        let mut m = Machine::default();
+        assert_eq!(m.start_live(sid(), "ch", 0, true, PANEL), Start::Accepted);
+        m.admit();
+        m.bound();
+        assert!(m.picture(10).is_some());
+        m.fail_admitted(601);
+        assert_eq!(m.fact(sid(), "ch"), None, "a picture proved the channel plays");
+        assert!(!m.breaker_open());
+        assert_eq!(m.start_live(sid(), "ch", 20, true, PANEL), Start::Accepted);
+    }
+
+    #[test]
+    fn a_failed_trailer_still_arms_the_breaker() {
+        let mut m = Machine::default();
+        assert_eq!(m.start_live(sid(), "ch", 0, true, PANEL), Start::Accepted);
+        m.halted(false);
+        assert_eq!(m.start(sid(), "trailer", 1, true), Start::Accepted);
+        m.admit();
+        m.fail_admitted(601);
+        assert!(m.breaker_open(), "a live session before it must not leave the flag behind");
     }
 }

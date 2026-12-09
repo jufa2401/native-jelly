@@ -53,6 +53,15 @@ pub(crate) enum AppFx {
         sid: crate::catalog::ServerId,
         reply: std::sync::mpsc::Sender<Result<crate::jf::livetv::Guide, crate::jf::livetv::Error>>,
     },
+    /// Mark Live TV channel `channel` (its item id) a favourite of `sid`'s user (`on`), or unmark
+    /// it ([`crate::jf::livetv::set_favourite`]) off the loop; the reply echoes both and whether
+    /// the server took it.
+    LiveFavourite {
+        sid: crate::catalog::ServerId,
+        channel: String,
+        on: bool,
+        reply: std::sync::mpsc::Sender<(String, bool, bool)>,
+    },
     /// A store command, executed as a `Deliver` to the store machine in the same drain.
     Store(StoreId, StoreCmd),
     /// Poll only the store work this visible route owns, after its read-only step returns.
@@ -267,6 +276,9 @@ pub(crate) enum PlayerReq {
     /// CH▲ (`up`) or CH▼ on a Live TV channel: tune the neighbouring channel
     /// (`route::adjacent_channel`). Nothing happens while the channel list has not landed.
     Tune { up: bool },
+    /// A channel typed on the number keys, or the previous channel: tune the channel `rk` from the
+    /// playing channel's queue (`route::queued_channel`).
+    TuneTo { rk: String },
     /// **Leave the player** — the one ritual the STOP key, a BACK with nothing else open, and the
     /// failure read-out's own BACK escape all perform (`exit_player`; restructure phase 12,
     /// replacing `app/run.rs`'s direct calls to it from the player's own key arms).
@@ -963,6 +975,10 @@ pub(crate) enum ContentReq {
         acodec: String,
         title: String,
     },
+    /// Preview a Live TV channel in `window`, the box beside the channel list: the same preview
+    /// machine as a hero's trailer (`player::preview`), shown in a window instead of the whole
+    /// screen. Does not push the player route; [`ContentReq::PreviewStop`] ends it.
+    LivePreview { channel: crate::catalog_fetch::PmsMovie, window: crate::player::preview::Window },
     /// Stop a hero preview and stay on the page.
     PreviewStop,
     /// **Pause or resume the live hero preview** — full-trailer mode's OK/PLAY/PAUSE. `Some(true)`
@@ -2327,7 +2343,15 @@ pub(crate) const SCREEN_SHAPES: &[&str] = &[
 // The Live TV tab becomes a timeline guide: each channel records its programmes, the guide's read
 // moment and the TV's UTC offset, and the window's pan.
 // Previous pin: 0x8b4a7f39e3e54d31.
-const SCREEN_SHAPES_PIN: u64 = 0xb9871b1eb6c8da41;
+// The Live TV tab opens on a channel list beside the timeline guide: it records which view shows,
+// and the list's scroll.
+// Previous pin: 0xb9871b1eb6c8da41.
+// The player and the Live TV tab record a channel number being typed; the player also the
+// previous channel, and the tab the channel the number reached.
+// Previous pin: 0x6c023cc81806fc82.
+// The Live TV tab records each channel's favourite mark and whether it shows only favourites.
+// Previous pin: 0x39e01c6cdad27075.
+const SCREEN_SHAPES_PIN: u64 = 0x36ae7fbdafba5dfd;
 
 #[cfg(test)]
 mod arg_tests {

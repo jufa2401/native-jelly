@@ -98,5 +98,13 @@
   "jellyfin.livetv.none": "Este servidor no tiene canales de TV en directo.",
   "jellyfin.livetv.failed": "Jellyfin no pudo cargar la guía de canales.",
   "jellyfin.livetv.nothing_on": "Sin información de programa",
-  "jellyfin.livetv.starts_in": "Empieza en {minutes} min"
+  "jellyfin.livetv.starts_in": "Empieza en {minutes} min",
+  "jellyfin.livetv.channels": "Canales",
+  "jellyfin.livetv.guide": "Guía",
+  "jellyfin.livetv.on_now": "Ahora",
+  "jellyfin.livetv.later": "Después",
+  "jellyfin.livetv.no_channel": "Ningún canal {number}",
+  "jellyfin.livetv.favourites": "Favoritos",
+  "jellyfin.livetv.hold_to_add": "Mantén OK para añadir a Favoritos",
+  "jellyfin.livetv.hold_to_remove": "Mantén OK para quitar de Favoritos"
 }

@@ -59,11 +59,19 @@ use input::{HudState, Scrub};
 /// "0 post-warmup samples", which is indistinguishable from a real regression.
 pub(crate) const WORD: &str = "player";
 
+use crate::appkit::channel_entry::{self, NumberEntry as ChannelEntry};
+
+/// Each queue row's channel number, in queue order: what Live TV number entry types against.
+fn channel_numbers(ps: &crate::route::PlaybackSession) -> impl Iterator<Item = &str> + Clone {
+    crate::route::channel_lineup(ps).iter().map(|row| row.channel_number.as_str())
+}
+
 /// The fields [`PlayerScreen::write`] canonicalises, for the recorder's shape pin (§5.4).
 pub(crate) const SHAPE: &str =
     "PlayerScreen{hud:{focus:i32,btn:i32,tab:i32,until:u32,dismissed:bool,visible_at_press:bool,\
      offer:Option<(u32,i64)>,was_standin:bool},scrub:{dir:i32,hold:bool,reveal:bool,drag:bool,\
-     ns:i64,commit_at:u32},transport_tap:bool,seek_burst:Option<(i64,u32)>,queued_jump:Option<i64>,origin:Option<u32>,repair_alert:{open:bool,confirm:bool,scroll:u32}}";
+     ns:i64,commit_at:u32},transport_tap:bool,seek_burst:Option<(i64,u32)>,queued_jump:Option<i64>,origin:Option<u32>,repair_alert:{open:bool,confirm:bool,scroll:u32},\
+     channel:{typed:str,on:Option<str>,previous:Option<str>,held:bool}}";
 
 /// **The page this playback was launched from**, as the container's own identity.
 ///
@@ -166,6 +174,15 @@ pub(crate) struct PlayerScreen {
     failure_up: bool,
     /// The transport clocks' prewarm memo — a render resource, not logical state (`prepare`).
     clock_warm: crate::appkit::player_hud::ClockWarm,
+    /// A Live TV channel number being typed on the remote's number keys.
+    channel_entry: ChannelEntry,
+    /// The Live TV channel playing at the last Tick, and the one before it: `0` typed first tunes
+    /// back to that one ([`channel_entry::zero_is_free`]).
+    on_channel: Option<String>,
+    previous_channel: Option<String>,
+    /// An OK or BACK press closed the number badge: its release is the badge's too, and must not
+    /// reach the transport.
+    entry_held: bool,
 }
 
 impl PlayerScreen {
@@ -194,6 +211,10 @@ impl PlayerScreen {
             failure_sel: 0,
             failure_up: false,
             clock_warm: Default::default(),
+            channel_entry: ChannelEntry::default(),
+            on_channel: None,
+            previous_channel: None,
+            entry_held: false,
         }
     }
 
@@ -552,6 +573,7 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
         }
         match ev {
             ScreenEvent::Tick(tick) => {
+                self.step_channel_entry(H::session(cx), tick.ms, fx);
                 self.render.ass.update(H::session(cx), tick.ms);
                 let failed = player_hud::readout_owns_frame(self.busy);
                 if failed && !self.failure_up {
@@ -596,6 +618,12 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
             }
             ScreenEvent::Input(input) => {
                 let ps = H::session(cx);
+                if let InputKind::Key { key, sym, wcode, edge, .. } = &input.kind {
+                    if let Some(handled) = self.channel_key(ps, consts::classify_input(*key, *sym, *wcode), *sym,
+                        *edge, input.at.ms, fx) {
+                        return handled;
+                    }
+                }
                 match &input.kind {
                     // The channel rocker tunes a Live TV channel's neighbours. It is the remote's own
                     // channel key, so it acts whatever the transport shows, a failed channel
@@ -639,6 +667,71 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Machine<H> for Play
 }
 
 impl PlayerScreen {
+    /// Live TV number entry's frame: note the channel playing (the previous-channel key's
+    /// memory) and let the badge's timeout take the channel it shows.
+    fn step_channel_entry<H: AppLike>(&mut self, ps: &crate::route::PlaybackSession, now_ms: u32,
+        fx: &mut Effects<'_, H>) {
+        if !crate::route::is_live(ps) {
+            self.channel_entry.cancel();
+            return;
+        }
+        let playing = crate::route::cur_rk(ps);
+        if !playing.is_empty() && self.on_channel.as_deref() != Some(playing.as_str()) {
+            self.previous_channel = self.on_channel.replace(playing);
+        }
+        let step = self.channel_entry.tick(now_ms, channel_numbers(ps));
+        Self::take_channel(ps, step, fx);
+    }
+
+    /// A key while a Live TV channel plays: digits type a channel number (`0` first tunes back to
+    /// the previous channel), and OK or BACK answer the badge while it is up. `None` passes the
+    /// key on; any other key closes the badge first.
+    fn channel_key<H: AppLike>(&mut self, ps: &crate::route::PlaybackSession, key: consts::Key, sym: u32,
+        edge: Edge, now_ms: u32, fx: &mut Effects<'_, H>) -> Option<Handled> {
+        if !crate::route::is_live(ps) { return None; }
+        if let Some(d) = channel_entry::digit(sym) {
+            if edge == Edge::Down {
+                if !self.channel_entry.open() && d == 0 && channel_entry::zero_is_free(channel_numbers(ps)) {
+                    if let Some(rk) = self.previous_channel.clone() { Self::ask(fx, PlayerReq::TuneTo { rk }); }
+                } else {
+                    let step = self.channel_entry.press(d, now_ms, channel_numbers(ps));
+                    Self::take_channel(ps, step, fx);
+                }
+            }
+            return Some(Handled::Yes);
+        }
+        let answers = matches!(key, consts::Key::Ok | consts::Key::Back);
+        if self.entry_held && answers {
+            if edge == Edge::Up { self.entry_held = false; }
+            return Some(Handled::Yes);
+        }
+        if !self.channel_entry.open() { return None; }
+        if !answers {
+            self.channel_entry.cancel();
+            return None;
+        }
+        if edge == Edge::Down {
+            if key == consts::Key::Ok {
+                let step = self.channel_entry.ok(channel_numbers(ps));
+                Self::take_channel(ps, step, fx);
+            } else {
+                self.channel_entry.cancel();
+            }
+            self.entry_held = true;
+        }
+        Some(Handled::Yes)
+    }
+
+    /// Tune the channel number entry took, unless it is the one playing.
+    fn take_channel<H: AppLike>(ps: &crate::route::PlaybackSession, step: channel_entry::Step,
+        fx: &mut Effects<'_, H>) {
+        if let channel_entry::Step::Take(at) = step {
+            if let Some(row) = crate::route::channel_lineup(ps).get(at).filter(|row| row.rk != crate::route::cur_rk(ps)) {
+                Self::ask(fx, PlayerReq::TuneTo { rk: row.rk.clone() });
+            }
+        }
+    }
+
     fn ask<H: AppLike>(fx: &mut Effects<'_, H>, req: PlayerReq) {
         fx.push(Fx::App(AppFx::Player(req)));
     }
@@ -1346,6 +1439,10 @@ impl LogicalState for PlayerScreen {
             c.u32(o.entry.0);
         });
         c.bool(self.repair_alert.is_open()).bool(self.repair_alert.choice() == crate::ui::decision_alert::Choice::Destructive).u32(self.repair_scroll);
+        c.str(self.channel_entry.typed());
+        c.option(self.on_channel.as_ref(), |c, rk| { c.str(rk); });
+        c.option(self.previous_channel.as_ref(), |c, rk| { c.str(rk); });
+        c.bool(self.entry_held);
     }
     fn probe(&self, out: &mut String) {
         out.push_str(WORD);
@@ -1416,6 +1513,11 @@ impl<H: PlayerLike + crate::screens::registry::MetadataLike> Screen<H> for Playe
         // instead of vanishing with the 4.5 s linger. AFTER the transport, so it is never dimmed by
         // the scrim; BEFORE the overlay panels, which the container draws above this page.
         crate::appkit::player_hud::draw_readout(ps, self.busy, now, self.failure_sel, f.measure);
+        if self.channel_entry.open() {
+            let reach = self.channel_entry.best(channel_numbers(ps)).and_then(|at| crate::route::channel_lineup(ps).get(at))
+                .map(|row| row.title.as_str());
+            channel_entry::draw(f.painter, &self.channel_entry, reach, f.measure);
+        }
         if self.repair_alert.visible() {
             self.repair_alert.draw_scrim();
             self.repair_alert.draw(nj_platform::i18n::msg::settings_cancel_c(), nj_platform::i18n::msg::widgets_repair_action_c(), f.measure);
@@ -2842,6 +2944,69 @@ mod repair_confirmation_tests {
     fn key_event(sym: u32, wcode: u32) -> ScreenEvent<TestHost> {
         ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: nj_machine::machine::Key::Other, sym, wcode, edge: Edge::Down, at_edge: false }, at: Tick::default(), source: Source::Sdl })
     }
+    fn digit_at(page: &mut PlayerScreen, ps: &crate::route::PlaybackSession, d: char, edge: Edge, ms: u32) -> Vec<PlayerReq> {
+        deliver(page, ps, None, ScreenEvent::Input(InputEvent {
+            kind: InputKind::Key { key: nj_machine::machine::Key::Other, sym: d as u32, wcode: 0, edge, at_edge: false },
+            at: Tick { ms, dt_us: 0 }, source: Source::Sdl }))
+    }
+    fn tune(rk: &str) -> Vec<PlayerReq> { vec![PlayerReq::TuneTo { rk: rk.into() }] }
+
+    /// Over a live channel the number keys type a channel number: one no other number goes on
+    /// from tunes at once, a shorter one after the badge's timeout, and the channel already
+    /// playing tunes nothing.
+    #[test]
+    fn a_typed_channel_number_tunes_that_channel() {
+        let _g = nj_base::testlock::serial();
+        let lineup = [("10", "1"), ("20", "2"), ("21", "21"), ("30", "3")];
+        let ps = crate::route::live_session_for_test(&lineup, "10");
+        crate::route::reset_player_control_for_test(&ps);
+        let mut page = PlayerScreen::new(EntryId(1));
+        assert_eq!(digit_at(&mut page, &ps, '3', Edge::Down, 0), tune("30"));
+        assert!(digit_at(&mut page, &ps, '3', Edge::Up, 10).is_empty(), "a digit's release is the badge's");
+        assert!(digit_at(&mut page, &ps, '2', Edge::Down, 100).is_empty(), "2 may still be 21");
+        assert!(page.channel_entry.open());
+        let tick = |ms| ScreenEvent::Tick(Tick { ms, dt_us: 16_000 });
+        assert!(deliver(&mut page, &ps, None, tick(100 + channel_entry::TIMEOUT_MS - 1)).is_empty());
+        assert_eq!(deliver(&mut page, &ps, None, tick(100 + channel_entry::TIMEOUT_MS)), tune("20"));
+        assert!(digit_at(&mut page, &ps, '1', Edge::Down, 5_000).is_empty(), "channel 1 is playing");
+    }
+
+    /// OK takes the number typed and BACK drops it, and neither release reaches the transport.
+    #[test]
+    fn ok_and_back_answer_the_number_badge() {
+        let _g = nj_base::testlock::serial();
+        let ps = crate::route::live_session_for_test(&[("10", "1"), ("20", "2"), ("21", "21")], "10");
+        crate::route::reset_player_control_for_test(&ps);
+        let mut page = PlayerScreen::new(EntryId(1));
+        let ok = |edge| ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: nj_machine::machine::Key::Ok,
+            sym: consts::SDLK_RETURN, wcode: 0, edge, at_edge: false }, at: Tick::default(), source: Source::Sdl });
+        digit_at(&mut page, &ps, '2', Edge::Down, 0);
+        assert_eq!(deliver(&mut page, &ps, None, ok(Edge::Down)), tune("20"));
+        assert!(deliver(&mut page, &ps, None, ok(Edge::Up)).is_empty());
+        assert!(!page.entry_held && !page.channel_entry.open());
+        digit_at(&mut page, &ps, '2', Edge::Down, 0);
+        assert!(deliver(&mut page, &ps, None, key_event(0, consts::WCODE_BACK)).is_empty());
+        assert!(!page.channel_entry.open(), "BACK drops the digits and stays on the channel");
+    }
+
+    /// `0` first tunes back to the channel played before this one, and again from there.
+    #[test]
+    fn zero_flips_to_the_previous_channel() {
+        let _g = nj_base::testlock::serial();
+        let lineup = [("10", "1"), ("20", "2")];
+        let tick = |ms| ScreenEvent::Tick(Tick { ms, dt_us: 16_000 });
+        let mut page = PlayerScreen::new(EntryId(1));
+        let first = crate::route::live_session_for_test(&lineup, "10");
+        crate::route::reset_player_control_for_test(&first);
+        deliver(&mut page, &first, None, tick(0));
+        assert!(digit_at(&mut page, &first, '0', Edge::Down, 10).is_empty(), "no channel before the first");
+        let second = crate::route::live_session_for_test(&lineup, "20");
+        deliver(&mut page, &second, None, tick(20));
+        assert_eq!(digit_at(&mut page, &second, '0', Edge::Down, 30), tune("10"));
+        deliver(&mut page, &first, None, tick(40));
+        assert_eq!(digit_at(&mut page, &first, '0', Edge::Down, 50), tune("20"));
+    }
+
     fn blocked() -> crate::route::PlaybackSession {
         let mut ps = crate::route::PlaybackSession::IDLE;
         ps.jail_load_blocked = true;

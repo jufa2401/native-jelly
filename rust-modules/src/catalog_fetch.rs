@@ -746,6 +746,11 @@ struct Shelf {
 struct SourceBuild {
     cw: Vec<CwItem>,
     shelves: Vec<Shelf>,
+    /// The Jellyfin Live TV channel request failed while the rest of Home answered, so this build
+    /// cannot say whether the server still has an On Now shelf: [`landed_ok`] keeps the previous
+    /// one. Never persisted; a landing consumes it.
+    #[serde(skip)]
+    live_unanswered: bool,
 }
 
 /// GET one source's hubs and project them. `None` = the request failed (transport, HTTP, or
@@ -764,7 +769,10 @@ fn fetch_source(c: &crate::catalog::Client, sid: ServerId) -> Option<SourceBuild
             let cw = nj_base::task::beside(s, "home-continue", || j.continue_watching_items(HUB_FETCH_COUNT));
             (j.home_shelves(HUB_FETCH_COUNT), cw.finish())
         });
-        return Some(project_jf(&shelves?, &cw?, sid));
+        let home = shelves?;
+        let mut build = project_jf(&home.shelves, &cw?, sid);
+        build.live_unanswered = !home.live_answered;
+        return Some(build);
     }
     let mc = c.home_hubs(HUB_FETCH_COUNT)?;
     // The Continue Watching shelf comes from the DEDICATED hub (see `project`). Its failure fails
@@ -1606,7 +1614,18 @@ fn commit(state: &mut PmsState, build: HubBuild) -> c_int {
 
 /// Record one source's success: it answers with this build from now on, and the backoff retires so
 /// its next failure starts at the bottom of the ladder instead of inheriting a 30 s wait.
-fn landed_ok(s: &mut Src, b: SourceBuild) {
+fn landed_ok(s: &mut Src, mut b: SourceBuild) {
+    // A failed Live TV channel request is not a server without channels: keep the On Now shelf the
+    // source last answered with. Dropping it withdrew the Live TV tab for one refresh, while that
+    // very tab was open, and sent focus to the account chip.
+    if std::mem::take(&mut b.live_unanswered) {
+        let kept = s.last.as_ref()
+            .and_then(|last| last.shelves.iter().find(|shelf| shelf.hub_id == crate::jf::LIVE_SHELF));
+        if let Some(shelf) = kept.filter(|_| !b.shelves.iter().any(|shelf| shelf.hub_id == crate::jf::LIVE_SHELF)) {
+            nj_base::eventlog::log(&format!("hubs: source {} kept On Now (channels unanswered)", s.sid.raw()));
+            b.shelves.insert(0, shelf.clone());
+        }
+    }
     // The success twin of `landed_fail`'s line. Without it a source that fetched and answered was
     // indistinguishable in the log from one still in flight — "hubs: source 1 fetching" with
     // nothing after it says only that the worker started. The SLOT, never the handle (a plex.tv
@@ -2017,7 +2036,7 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
 /// that cannot express the app's ordinary state quietly limits what can be tested through it.
 #[cfg(test)]
 fn build_test(n: usize) -> SourceBuild {
-    SourceBuild {
+    SourceBuild { live_unanswered: false,
         cw: Vec::new(),
         shelves: vec![Shelf {
             title: "Continue Watching".into(),
@@ -2088,7 +2107,7 @@ pub(crate) fn seed_two_library_home_for_test(
     };
     let mut source = Src::new(sid, String::new());
     source.state = HubState::Ready;
-    source.last = Some(SourceBuild {
+    source.last = Some(SourceBuild { live_unanswered: false,
         cw: Vec::new(),
         shelves: vec![Shelf {
             title: "Recent".into(),

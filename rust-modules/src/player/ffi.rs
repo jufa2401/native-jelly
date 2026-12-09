@@ -67,7 +67,7 @@ mod sys {
         pub(super) fn acb_bind(media_id: *const c_char);
         pub(super) fn acb_send_video_data(source_info: *const c_char) -> c_int;
         pub(super) fn acb_send_atmos(media_id: *const c_char) -> c_int;
-        pub(super) fn acb_start(x: c_long, y: c_long, w: c_long, h: c_long);
+        pub(super) fn acb_start(x: c_long, y: c_long, w: c_long, h: c_long, full: c_int);
         pub(super) fn acb_unload();
         pub(super) fn acb_pause();
         pub(super) fn acb_resume();
@@ -234,8 +234,8 @@ impl nj_platform::tv::sink::VideoSink for StarfishSink {
         sys::acb_send_atmos(media_id)
     }
     #[inline]
-    unsafe fn plane_start(&self, _: &MainThread, x: c_long, y: c_long, w: c_long, h: c_long) {
-        sys::acb_start(x, y, w, h)
+    unsafe fn plane_start(&self, _: &MainThread, x: c_long, y: c_long, w: c_long, h: c_long, full: bool) {
+        sys::acb_start(x, y, w, h, c_int::from(full))
     }
     #[inline]
     unsafe fn plane_unload(&self, _: &MainThread) {

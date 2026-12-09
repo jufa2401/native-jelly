@@ -855,9 +855,12 @@ int acb_send_video_data(const char *sourceInfo) {
     if (!g_acb) return 0;
     return acb.setMediaVideoData(g_acb, sourceInfo, &g_taskId);
 }
-void acb_start(long x, long y, long w, long h) {
+/* `full` is the SDK header's `bool fullScreen` (appswitching-control-block/AcbAPI.h): 1 for a
+ * playback, 0 for a window inside the page (the Live TV preview beside the channel list). */
+void acb_start(long x, long y, long w, long h, int full) {
     if (!g_acb) return;
-    acb.setDisplayWindow(g_acb, x, y, w, h, 1, &g_taskId);
+    acb.setDisplayWindow(g_acb, x, y, w, h, full ? 1 : 0, &g_taskId);
+    if (elogf) { fprintf(elogf, "acb setDisplayWindow %ld,%ld %ldx%ld full=%d\n", x, y, w, h, full ? 1 : 0); fflush(elogf); }
     acb.setState(g_acb, APPSTATE_FOREGROUND, PLAYSTATE_PLAYING, &g_taskId);
 }
 void acb_unload(void) {

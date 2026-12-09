@@ -21,6 +21,7 @@
 // "dead".
 #![allow(dead_code)]
 
+pub(crate) mod channel_entry; // typing a Live TV channel number (the player and the Live TV tab)
 pub mod chapters_panel;
 pub mod info_panel;
 pub mod more_menu; // the player's `…` overflow popover (holds the Stats for nerds toggle)

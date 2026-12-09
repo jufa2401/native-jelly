@@ -111,7 +111,7 @@ fn live_home_detail_and_search() {
     let l = need_live!();
     let c = &l.client;
     let j = c.jf().expect("a Jellyfin seat");
-    let shelves = j.home_shelves(12).expect("home shelves");
+    let shelves = j.home_shelves(12).expect("home shelves").shelves;
     eprintln!("home shelves: {:?}", shelves.iter().map(|s| (s.identifier.as_str(), s.items.len())).collect::<Vec<_>>());
     let cw = j.continue_watching_items(12).expect("continue watching");
     eprintln!("continue watching: {}", cw.len());

@@ -356,6 +356,19 @@ impl JfLoopback {
 
     /// Stop serving and yield every request seen. Empties the server table: a test running two
     /// loopbacks finishes them together.
+    /// Wait, up to five seconds, for a request whose line contains `needle`: the stop of a
+    /// preview is sent from a worker thread, which nothing in the test can join.
+    pub(super) fn await_line(&self, needle: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if self.log.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.line.contains(needle)) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
     pub(super) fn finish(self) -> Vec<JfRequest> {
         let _ = self.done.send(());
         let requests = self.log.clone();

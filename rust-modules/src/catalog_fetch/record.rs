@@ -114,7 +114,7 @@ mod tests {
             aired: "2026-09-08".into(), child_count: i64::MAX,
         };
         Landing { gen: 7, seq: 19, sid: m.sid, client: None, token_gen: 5,
-            build: Some(SourceBuild {
+            build: Some(SourceBuild { live_unanswered: false,
                 cw: vec![CwItem { last_viewed_at: i64::MAX, m: m.clone() }],
                 shelves: vec![Shelf { title: "Shelf".into(), hub_id: "provider.hub".into(),
                     key: "/hub/key".into(), items: vec![m], total: 0 }],
